@@ -1,0 +1,16 @@
+quotex_pro_desk/
+├── main.py
+├── requirements.txt
+├── core/
+│   ├── __init__.py
+│   ├── signal_engine.py
+│   ├── pro_analyst.py
+│   ├── risk_guard.py
+│   └── gsheet_logger.py
+├── platforms/
+│   ├── __init__.py
+│   ├── base_adapter.py
+│   ├── quotex_adapter.py
+│   └── custom_platform_adapter.py
+└── tg_ui/
+    └── menu_bot.py
