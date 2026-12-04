@@ -193,14 +193,18 @@ class ProMenuDesk:
                 lines.append(f"• {k}: {ad.info()}")
             self.send_with_menu(chat_id, "\n".join(lines))
 
-    def poll_once(self):
-        url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){self.token}/getUpdates"
+        def poll_once(self):
+        url = f"https://api.telegram.org/bot{self.token}/getUpdates"
         try:
             r = requests.get(url, params={"offset": self.offset, "timeout": 15}, timeout=20)
             if not r.ok:
+                print(f"TG_POLL HTTP {r.status_code}: {r.text[:150]}", flush=True)
+                time.sleep(3)
                 return
             data = r.json()
             if not data.get("ok"):
+                print(f"TG_POLL not ok: {data}", flush=True)
+                time.sleep(3)
                 return
             for upd in data.get("result", []):
                 self.offset = upd["update_id"] + 1
@@ -208,6 +212,7 @@ class ProMenuDesk:
                     msg = upd["message"]
                     txt = msg.get("text", "")
                     cid = str((msg.get("chat") or {}).get("id", ""))
+                    print(f"TG_MSG [{cid}]: {txt}", flush=True)
                     if txt and cid:
                         self.handle_text(txt, cid)
                 elif "callback_query" in upd:
@@ -218,5 +223,7 @@ class ProMenuDesk:
                     self.answer_callback(cb_id, "Details opened")
                     if data_cb == "show_details" and cid:
                         self.send_with_menu(cid, self.last_detail_card)
-        except Exception:
+        except Exception as e:
+            print(f"TG_POLL err: {e}", flush=True)
             time.sleep(2)
+
