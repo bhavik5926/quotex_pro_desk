@@ -34,12 +34,13 @@ class ProMenuDesk:
             return {}
         try:
             r = requests.post(
-                f"[https://api.telegram.org/bot](https://api.telegram.org/bot){self.token}/{method}",
+                f"https://api.telegram.org/bot{self.token}/{method}",
                 json=payload,
                 timeout=12,
             )
             return r.json() if r.ok else {}
-        except Exception:
+        except Exception as e:
+            print(f"TG_API err ({method}): {e}", flush=True)
             return {}
 
     def main_menu_keyboard(self) -> dict:
@@ -134,10 +135,9 @@ class ProMenuDesk:
             )
             self.send_with_menu(chat_id, msg, with_detail_btn=True)
 
-        def handle_text(self, text: str, chat_id: str):
+    def handle_text(self, text: str, chat_id: str):
         t = (text or "").strip()
         low = t.lower().split("@")[0]
-        
 
         if low in ("/start", "/menu", "menu"):
             self.send_with_menu(
@@ -194,7 +194,7 @@ class ProMenuDesk:
                 lines.append(f"• {k}: {ad.info()}")
             self.send_with_menu(chat_id, "\n".join(lines))
 
-        def poll_once(self):
+    def poll_once(self):
         url = f"https://api.telegram.org/bot{self.token}/getUpdates"
         try:
             r = requests.get(url, params={"offset": self.offset, "timeout": 15}, timeout=20)
@@ -227,4 +227,3 @@ class ProMenuDesk:
         except Exception as e:
             print(f"TG_POLL err: {e}", flush=True)
             time.sleep(2)
-
