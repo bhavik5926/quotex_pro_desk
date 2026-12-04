@@ -134,9 +134,10 @@ class ProMenuDesk:
             )
             self.send_with_menu(chat_id, msg, with_detail_btn=True)
 
-    def handle_text(self, text: str, chat_id: str):
+        def handle_text(self, text: str, chat_id: str):
         t = (text or "").strip()
-        low = t.lower()
+        low = t.lower().split("@")[0]
+        
 
         if low in ("/start", "/menu", "menu"):
             self.send_with_menu(
