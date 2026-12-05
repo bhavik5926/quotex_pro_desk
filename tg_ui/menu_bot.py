@@ -175,10 +175,10 @@ class ProMenuDesk:
             self.auto_mode = False
             self.send_with_menu(chat_id, "💀 Account equity $0.00 tak pahunch gayi (Wipeout test complete).")
 
-    def run_best_pair_scan(self, chat_id: str):
+        def run_best_pair_scan(self, chat_id: str):
         can, reason = self.guard.can_trade(self.bankroll)
         if not can:
-            self.send_with_menu(chat_id, f"⛔ Test Stop: {reason}")
+            self.send_with_menu(chat_id, f"⛔ Status Alert: {reason}")
             return
 
         if hasattr(self.adapter, "get_candidate_pairs"):
@@ -202,34 +202,33 @@ class ProMenuDesk:
             else {"expiry_sec": 60}
         )
         expiry_sec = int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+        next_st = self.guard.next_stake(self.bankroll)
 
         top_scores_txt = "\n".join(
             f"• {item['pair']}: Score {item['score']}/100 ({item['direction']})"
             for item in ranked[:4]
         )
 
-        if ai_dec["action"] in ("CALL", "PUT") and self.auto_mode:
-            self._execute_and_log(top, ai_dec, expiry_sec, trigger="manual_scan", chat_id=chat_id)
-        else:
-            next_st = self.guard.next_stake(self.bankroll)
-            self.last_detail_card = (
-                f"🔍 FULL SIGNAL & PAIR DETAILS\n"
-                f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
-                f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
-                f"Metrics: {top.get('metrics')}\n"
-                f"Quant Note: {top.get('reason')}\n"
-                f"AI Decision: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
-                f"AI Reason: {ai_dec['reason']}\n"
-                f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
-                f"Equity: ${self.bankroll:.2f} | Daily PnL: {self.guard.daily_pnl:+.2f}$"
-            )
-            msg = (
-                f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
-                f"Best Candidate: {top['pair']} (Score {top['score']}/100)\n"
-                f"Action: {ai_dec['action']} | Next Stake: ${next_st:.2f}\n\n"
-                f"Top Scored Pairs:\n{top_scores_txt}"
-            )
-            self.send_with_menu(chat_id, msg, with_detail_btn=True)
+        self.last_detail_card = (
+            f"🔍 SCAN & SETUP DETAILS (SCAN ONLY)\n"
+            f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+            f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
+            f"Metrics: {top.get('metrics')}\n"
+            f"Quant Note: {top.get('reason')}\n"
+            f"AI Setup: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
+            f"AI Reason: {ai_dec['reason']}\n"
+            f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
+            f"Equity: ${self.bankroll:.2f} | Daily PnL: {self.guard.daily_pnl:+.2f}$ | Auto: {'ON' if self.auto_mode else 'OFF'}"
+        )
+
+        msg = (
+            f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
+            f"Top Setup: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
+            f"Auto Score Execution: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
+            f"Top Scored Pairs:\n{top_scores_txt}"
+        )
+        self.send_with_menu(chat_id, msg, with_detail_btn=True)
+
 
     def run_continuous_tick(self, min_score: int = 68):
         if not self.auto_mode or not self.default_chat_id:
