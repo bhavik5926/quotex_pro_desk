@@ -25,6 +25,26 @@ def start_health_server():
     print(f"Health server listening on 0.0.0.0:{port}", flush=True)
 
 
+def start_auto_scanner(desk: ProMenuDesk):
+    interval_sec = max(10, int(os.getenv("AUTO_SCAN_SEC", "20")))
+    min_score = max(40, min(95, int(os.getenv("MIN_SCORE_TO_TRADE", "65"))))
+
+    def _loop():
+        print(f"Auto-scanner active (every {interval_sec}s, min_score={min_score})...", flush=True)
+        while True:
+            time.sleep(interval_sec)
+            try:
+                if not desk.default_chat_id:
+                    print("AUTO_SCAN skipped: TG_CHAT_ID is empty", flush=True)
+                    continue
+                desk.run_continuous_tick(min_score=min_score)
+            except Exception as e:
+                print(f"AUTO_SCAN err: {e}", flush=True)
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+
+
 def main():
     start_health_server()
     desk = ProMenuDesk()
@@ -42,10 +62,12 @@ def main():
     except Exception:
         pass
 
+    start_auto_scanner(desk)
+
     if desk.default_chat_id:
         desk.send_with_menu(
             desk.default_chat_id,
-            "🚀 Quotex AI Pro Desk Online! Neeche menu buttons use karein.",
+            f"🚀 Quotex AI Pro Desk Online!\nAuto-Scan: {'ON' if desk.auto_mode else 'OFF'} | Equity: ${desk.bankroll:.2f}",
         )
 
     print("Quotex AI Pro Desk polling started...", flush=True)
