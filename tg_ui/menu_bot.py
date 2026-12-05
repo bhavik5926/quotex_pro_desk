@@ -10,6 +10,8 @@ from platforms.quotex_adapter import QuotexAdapter
 
 
 class ProMenuDesk:
+    VALID_TIMEFRAMES = ("1M", "3M", "5M", "15M")
+
     def __init__(self):
         self.token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
         self.default_chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
@@ -18,9 +20,17 @@ class ProMenuDesk:
             "other": CustomPlatformAdapter(),
         }
         self.active_platform_key = "quotex"
+        self.timeframe = "1M"
         self.auto_mode = True
         self.bankroll = 200.0
-        self.guard = RiskGuard(stake_usd=5.0, max_daily_loss_usd=25.0, max_consecutive_losses=3)
+        self.guard = RiskGuard(
+            base_stake_usd=2.0,
+            martingale_multiplier=2.0,
+            max_martingale_steps=5,
+            max_daily_loss_usd=200.0,
+            halt_on_consecutive_losses=False,
+            max_consecutive_losses=3,
+        )
         self.recent_trades: list[dict] = []
         self.last_detail_card = "Abhi koi scan detail nahi hai."
         self.offset = 0
@@ -47,14 +57,28 @@ class ProMenuDesk:
         return {
             "keyboard": [
                 [{"text": "🎯 Best Pair Scan"}, {"text": "📊 Pro Status"}],
-                [{"text": "🤖 Auto Mode"}, {"text": "📈 Recent Trades"}],
-                [{"text": "📄 Sheet Sync"}, {"text": "🌐 Platforms"}],
+                [{"text": "⏱ Timeframe"}, {"text": "🤖 Auto Mode"}],
+                [{"text": "📈 Recent Trades"}, {"text": "📄 Sheet Sync"}],
+                [{"text": "🌐 Platforms"}],
             ],
             "resize_keyboard": True,
             "is_persistent": True,
         }
 
-    def send_with_menu(self, chat_id: str, text: str, with_detail_btn: bool = False):
+    def timeframe_inline_keyboard(self) -> dict:
+        row = []
+        for tf in self.VALID_TIMEFRAMES:
+            mark = "✅ " if tf == self.timeframe else ""
+            row.append({"text": f"{mark}{tf}", "callback_data": f"set_tf:{tf}"})
+        return {"inline_keyboard": [row]}
+
+    def send_with_menu(
+        self,
+        chat_id: str,
+        text: str,
+        with_detail_btn: bool = False,
+        tf_picker: bool = False,
+    ):
         target = str(chat_id or self.default_chat_id).strip()
         if not target:
             return
@@ -63,7 +87,9 @@ class ProMenuDesk:
             "text": text,
             "reply_markup": self.main_menu_keyboard(),
         }
-        if with_detail_btn:
+        if tf_picker:
+            payload["reply_markup"] = self.timeframe_inline_keyboard()
+        elif with_detail_btn:
             payload["reply_markup"] = {
                 "inline_keyboard": [
                     [{"text": "🔍 Full Details", "callback_data": "show_details"}]
@@ -75,65 +101,169 @@ class ProMenuDesk:
         if cb_id:
             self._api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:180]})
 
-    def run_best_pair_scan(self, chat_id: str):
-        can, reason = self.guard.can_trade()
-        if not can:
-            self.send_with_menu(chat_id, f"⛔ Risk Guard Active: {reason}\nAuto Mode pause rakha hai.")
+    def _execute_and_log(self, top: dict, ai_dec: dict, expiry_sec: int, trigger: str, chat_id: str):
+        stake_used = self.guard.next_stake(self.bankroll)
+        if stake_used <= 0:
+            self.auto_mode = False
+            self.send_with_menu(chat_id, "💀 Equity $0.00 ho gaya hai! Simulation test stop.")
             return
 
-        pairs_data = self.adapter.get_candidate_pairs()
+        try:
+            trade = self.adapter.execute_order(
+                pair=top["pair"],
+                direction=ai_dec["action"],
+                stake_usd=stake_used,
+                expiry_sec=expiry_sec,
+                auto_mode=True,
+                timeframe=self.timeframe,
+            )
+        except TypeError:
+            trade = self.adapter.execute_order(
+                pair=top["pair"],
+                direction=ai_dec["action"],
+                stake_usd=stake_used,
+                expiry_sec=expiry_sec,
+                auto_mode=True,
+            )
+
+        step_before = self.guard.martingale_step
+        trade.setdefault("timeframe", self.timeframe)
+        trade["martingale_step_used"] = step_before
+        self.bankroll = round(max(0.0, self.bankroll + trade["pnl_usd"]), 2)
+        self.guard.record_outcome(trade["pnl_usd"], self.bankroll)
+        self.recent_trades.append(trade)
+
+        push_to_gsheet(
+            "trade",
+            {
+                **trade,
+                "bankroll": self.bankroll,
+                "score": top["score"],
+                "timeframe": self.timeframe,
+                "martingale_step_used": step_before,
+                "next_martingale_step": self.guard.martingale_step,
+                "next_stake_usd": self.guard.stake_usd,
+                "trigger": trigger,
+            },
+        )
+
+        self.last_detail_card = (
+            f"🔍 FULL SIGNAL & PAIR DETAILS ({trigger.upper()})\n"
+            f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+            f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
+            f"Metrics: {top.get('metrics')}\n"
+            f"Quant Note: {top.get('reason')}\n"
+            f"AI Decision: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
+            f"AI Reason: {ai_dec['reason']}\n"
+            f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps})\n"
+            f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Equity: ${self.bankroll:.2f}\n"
+            f"Next Stake: ${self.guard.stake_usd:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
+            f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}"
+        )
+
+        tag = "🤖 AUTO TRADE" if trigger == "auto_loop" else "🎯 BEST PAIR SIGNAL"
+        mg_note = f"MG Step {step_before} → Next ${self.guard.stake_usd:.2f}"
+        msg = (
+            f"{tag} ({self.active_platform_key.upper()} | {self.timeframe})\n"
+            f"Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
+            f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
+            f"Equity: ${self.bankroll:.2f} | {mg_note}"
+        )
+        self.send_with_menu(chat_id, msg, with_detail_btn=True)
+
+        if self.bankroll <= 0:
+            self.auto_mode = False
+            self.send_with_menu(chat_id, "💀 Account equity $0.00 tak pahunch gayi (Wipeout test complete).")
+
+    def run_best_pair_scan(self, chat_id: str):
+        can, reason = self.guard.can_trade(self.bankroll)
+        if not can:
+            self.send_with_menu(chat_id, f"⛔ Test Stop: {reason}")
+            return
+
+        if hasattr(self.adapter, "get_candidate_pairs"):
+            try:
+                pairs_data = self.adapter.get_candidate_pairs(timeframe=self.timeframe)
+            except TypeError:
+                pairs_data = self.adapter.get_candidate_pairs()
+        else:
+            pairs_data = {}
+
         ranked = rank_pairs_by_score(pairs_data)
         top = ranked[0] if ranked else None
         if not top:
             self.send_with_menu(chat_id, "Koi pair data nahi mila.")
             return
 
-        ai_dec = analyze_top_setup(top, platform=self.active_platform_key)
+        ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
+        tf_meta = (
+            self.adapter.get_timeframe_meta(self.timeframe)
+            if hasattr(self.adapter, "get_timeframe_meta")
+            else {"expiry_sec": 60}
+        )
+        expiry_sec = int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+
         top_scores_txt = "\n".join(
             f"• {item['pair']}: Score {item['score']}/100 ({item['direction']})"
             for item in ranked[:4]
         )
 
-        self.last_detail_card = (
-            f"🔍 FULL SIGNAL & PAIR DETAILS\n"
-            f"Platform: {self.active_platform_key.upper()}\n"
-            f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
-            f"Metrics: {top.get('metrics')}\n"
-            f"Quant Note: {top.get('reason')}\n"
-            f"AI Decision: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {ai_dec['expiry_sec']}s)\n"
-            f"AI Reason: {ai_dec['reason']}\n"
-            f"Stake: ${self.guard.stake_usd:.2f} | Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}"
-        )
-
         if ai_dec["action"] in ("CALL", "PUT") and self.auto_mode:
-            trade = self.adapter.execute_order(
-                pair=top["pair"],
-                direction=ai_dec["action"],
-                stake_usd=self.guard.stake_usd,
-                expiry_sec=ai_dec["expiry_sec"],
-                auto_mode=self.auto_mode,
-            )
-            self.bankroll = round(self.bankroll + trade["pnl_usd"], 2)
-            self.guard.record_outcome(trade["pnl_usd"])
-            self.recent_trades.append(trade)
-            ok_s, msg_s = push_to_gsheet("trade", {**trade, "bankroll": self.bankroll, "score": top["score"]})
-
-            summary = (
-                f"🎯 BEST PAIR SIGNAL ({self.active_platform_key.upper()})\n"
-                f"Top Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
-                f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Bank: ${self.bankroll:.2f}\n"
-                f"Sheet: {'OK' if ok_s else msg_s}\n\n"
-                f"Top Scored Pairs:\n{top_scores_txt}"
-            )
-            self.send_with_menu(chat_id, summary, with_detail_btn=True)
+            self._execute_and_log(top, ai_dec, expiry_sec, trigger="manual_scan", chat_id=chat_id)
         else:
+            next_st = self.guard.next_stake(self.bankroll)
+            self.last_detail_card = (
+                f"🔍 FULL SIGNAL & PAIR DETAILS\n"
+                f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+                f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
+                f"Metrics: {top.get('metrics')}\n"
+                f"Quant Note: {top.get('reason')}\n"
+                f"AI Decision: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
+                f"AI Reason: {ai_dec['reason']}\n"
+                f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
+                f"Equity: ${self.bankroll:.2f} | Daily PnL: {self.guard.daily_pnl:+.2f}$"
+            )
             msg = (
-                f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()})\n"
+                f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
                 f"Best Candidate: {top['pair']} (Score {top['score']}/100)\n"
-                f"Action: {ai_dec['action']} | Auto: {'ON' if self.auto_mode else 'OFF'}\n\n"
+                f"Action: {ai_dec['action']} | Next Stake: ${next_st:.2f}\n\n"
                 f"Top Scored Pairs:\n{top_scores_txt}"
             )
             self.send_with_menu(chat_id, msg, with_detail_btn=True)
+
+    def run_continuous_tick(self, min_score: int = 68):
+        if not self.auto_mode or not self.default_chat_id:
+            return
+        can, reason = self.guard.can_trade(self.bankroll)
+        if not can:
+            self.auto_mode = False
+            self.send_with_menu(self.default_chat_id, f"⛔ Auto-Scan Stopped: {reason}")
+            return
+
+        if hasattr(self.adapter, "get_candidate_pairs"):
+            try:
+                pairs_data = self.adapter.get_candidate_pairs(timeframe=self.timeframe)
+            except TypeError:
+                pairs_data = self.adapter.get_candidate_pairs()
+        else:
+            pairs_data = {}
+
+        ranked = rank_pairs_by_score(pairs_data)
+        top = ranked[0] if ranked else None
+        if not top or int(top.get("score", 0)) < min_score:
+            return
+
+        ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
+        if ai_dec.get("action") not in ("CALL", "PUT"):
+            return
+
+        tf_meta = (
+            self.adapter.get_timeframe_meta(self.timeframe)
+            if hasattr(self.adapter, "get_timeframe_meta")
+            else {"expiry_sec": 60}
+        )
+        expiry_sec = int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+        self._execute_and_log(top, ai_dec, expiry_sec, trigger="auto_loop", chat_id=self.default_chat_id)
 
     def handle_text(self, text: str, chat_id: str):
         t = (text or "").strip()
@@ -143,29 +273,36 @@ class ProMenuDesk:
             self.send_with_menu(
                 chat_id,
                 f"🚀 Quotex AI Pro Desk Ready!\n"
-                f"Platform: {self.active_platform_key.upper()} | Auto: {'ON' if self.auto_mode else 'OFF'}\n"
-                f"Neeche menu buttons se sab check karein.",
+                f"Equity: ${self.bankroll:.2f} | Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f}\n"
+                f"MG Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
             )
         elif t == "🎯 Best Pair Scan" or low == "/scan":
             self.run_best_pair_scan(chat_id)
+        elif t == "⏱ Timeframe" or low == "/tf":
+            self.send_with_menu(
+                chat_id,
+                f"⏱ Timeframe Chunein (Active: {self.timeframe})\nOptions: 1M, 3M, 5M, 15M",
+                tf_picker=True,
+            )
         elif t == "📊 Pro Status" or low == "/status":
-            can, reason = self.guard.can_trade()
+            can, reason = self.guard.can_trade(self.bankroll)
             self.send_with_menu(
                 chat_id,
                 f"📊 PRO STATUS\n"
-                f"Platform: {self.active_platform_key.upper()}\n"
-                f"Bankroll: ${self.bankroll:.2f}\n"
-                f"Auto Execution: {'ON' if self.auto_mode else 'OFF'}\n"
+                f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+                f"Equity: ${self.bankroll:.2f}\n"
+                f"Base Stake: ${self.guard.base_stake_usd:.2f} | Next Stake: ${self.guard.next_stake(self.bankroll):.2f}\n"
+                f"Martingale Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier}x)\n"
                 f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}\n"
-                f"Guard Status: {'ACTIVE (' + reason + ')' if not can else 'HEALTHY'}",
+                f"3-Loss Auto-Pause: OFF (Test Mode) | Status: {'ACTIVE (' + reason + ')' if not can else 'RUNNING'}",
             )
         elif t == "🤖 Auto Mode" or low == "/auto":
             self.auto_mode = not self.auto_mode
-            if self.auto_mode and self.guard.halted:
-                self.guard.reset_halt()
+            if self.auto_mode and self.guard.halted and self.bankroll > 0:
+                self.guard.reset_halt(self.bankroll)
             self.send_with_menu(
                 chat_id,
-                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai ({self.active_platform_key.upper()}).",
+                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (Equity: ${self.bankroll:.2f}, Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
             )
         elif t == "📈 Recent Trades" or low == "/trades":
             if not self.recent_trades:
@@ -173,8 +310,11 @@ class ProMenuDesk:
                 return
             lines = ["📈 RECENT TRADES:"]
             for tr in self.recent_trades[-6:]:
+                tf_tag = tr.get("timeframe", self.timeframe)
+                mg_s = tr.get("martingale_step_used", 0)
+                st_v = tr.get("stake_usd", self.guard.base_stake_usd)
                 lines.append(
-                    f"• {tr['pair']} {tr['direction']} → {tr['result']} ({tr['pnl_usd']:+.2f}$)"
+                    f"• [{tf_tag}|MG{mg_s}|${st_v:.0f}] {tr['pair']} {tr['direction']} → {tr['result']} ({tr['pnl_usd']:+.2f}$)"
                 )
             self.send_with_menu(chat_id, "\n".join(lines))
         elif t == "📄 Sheet Sync" or low == "/sync":
@@ -182,14 +322,18 @@ class ProMenuDesk:
                 "status_sync",
                 {
                     "platform": self.active_platform_key,
+                    "timeframe": self.timeframe,
                     "bankroll": self.bankroll,
+                    "base_stake_usd": self.guard.base_stake_usd,
+                    "next_stake_usd": self.guard.next_stake(self.bankroll),
+                    "martingale_step": self.guard.martingale_step,
                     "daily_pnl": self.guard.daily_pnl,
                     "trades_count": len(self.recent_trades),
                 },
             )
             self.send_with_menu(chat_id, f"📄 Google Sheet: {msg} ({'OK' if ok else 'Check URL'})")
         elif t == "🌐 Platforms" or low == "/platforms":
-            lines = [f"🌐 PLATFORMS (Active: {self.active_platform_key.upper()}):"]
+            lines = [f"🌐 PLATFORMS (Active: {self.active_platform_key.upper()} | TF: {self.timeframe}):"]
             for k, ad in self.adapters.items():
                 lines.append(f"• {k}: {ad.info()}")
             self.send_with_menu(chat_id, "\n".join(lines))
@@ -221,9 +365,20 @@ class ProMenuDesk:
                     cb_id = cq.get("id", "")
                     data_cb = cq.get("data", "")
                     cid = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
-                    self.answer_callback(cb_id, "Details opened")
-                    if data_cb == "show_details" and cid:
-                        self.send_with_menu(cid, self.last_detail_card)
+                    if data_cb == "show_details":
+                        self.answer_callback(cb_id, "Details opened")
+                        if cid:
+                            self.send_with_menu(cid, self.last_detail_card)
+                    elif data_cb.startswith("set_tf:"):
+                        chosen_tf = data_cb.split(":", 1)[1].upper()
+                        if chosen_tf in self.VALID_TIMEFRAMES:
+                            self.timeframe = chosen_tf
+                            self.answer_callback(cb_id, f"Timeframe set to {chosen_tf}")
+                            if cid:
+                                self.send_with_menu(
+                                    cid,
+                                    f"⏱ Timeframe updated to **{self.timeframe}**.",
+                                )
         except Exception as e:
             print(f"TG_POLL err: {e}", flush=True)
             time.sleep(2)
