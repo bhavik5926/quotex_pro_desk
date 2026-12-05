@@ -101,6 +101,24 @@ class ProMenuDesk:
         if cb_id:
             self._api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:180]})
 
+    def _get_ranked_pairs(self) -> list[dict]:
+        if hasattr(self.adapter, "get_candidate_pairs"):
+            try:
+                pairs_data = self.adapter.get_candidate_pairs(timeframe=self.timeframe)
+            except TypeError:
+                pairs_data = self.adapter.get_candidate_pairs()
+        else:
+            pairs_data = {}
+        return rank_pairs_by_score(pairs_data)
+
+    def _get_expiry_sec(self, ai_dec: dict) -> int:
+        tf_meta = (
+            self.adapter.get_timeframe_meta(self.timeframe)
+            if hasattr(self.adapter, "get_timeframe_meta")
+            else {"expiry_sec": 60}
+        )
+        return int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+
     def _execute_and_log(self, top: dict, ai_dec: dict, expiry_sec: int, trigger: str, chat_id: str):
         stake_used = self.guard.next_stake(self.bankroll)
         if stake_used <= 0:
@@ -161,10 +179,9 @@ class ProMenuDesk:
             f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}"
         )
 
-        tag = "🤖 AUTO TRADE" if trigger == "auto_loop" else "🎯 BEST PAIR SIGNAL"
         mg_note = f"MG Step {step_before} → Next ${self.guard.stake_usd:.2f}"
         msg = (
-            f"{tag} ({self.active_platform_key.upper()} | {self.timeframe})\n"
+            f"🤖 AUTO TRADE ({self.active_platform_key.upper()} | {self.timeframe})\n"
             f"Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
             f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
             f"Equity: ${self.bankroll:.2f} | {mg_note}"
@@ -175,33 +192,20 @@ class ProMenuDesk:
             self.auto_mode = False
             self.send_with_menu(chat_id, "💀 Account equity $0.00 tak pahunch gayi (Wipeout test complete).")
 
-        def run_best_pair_scan(self, chat_id: str):
+    def run_best_pair_scan(self, chat_id: str):
         can, reason = self.guard.can_trade(self.bankroll)
         if not can:
             self.send_with_menu(chat_id, f"⛔ Status Alert: {reason}")
             return
 
-        if hasattr(self.adapter, "get_candidate_pairs"):
-            try:
-                pairs_data = self.adapter.get_candidate_pairs(timeframe=self.timeframe)
-            except TypeError:
-                pairs_data = self.adapter.get_candidate_pairs()
-        else:
-            pairs_data = {}
-
-        ranked = rank_pairs_by_score(pairs_data)
+        ranked = self._get_ranked_pairs()
         top = ranked[0] if ranked else None
         if not top:
             self.send_with_menu(chat_id, "Koi pair data nahi mila.")
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
-        tf_meta = (
-            self.adapter.get_timeframe_meta(self.timeframe)
-            if hasattr(self.adapter, "get_timeframe_meta")
-            else {"expiry_sec": 60}
-        )
-        expiry_sec = int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+        expiry_sec = self._get_expiry_sec(ai_dec)
         next_st = self.guard.next_stake(self.bankroll)
 
         top_scores_txt = "\n".join(
@@ -224,11 +228,10 @@ class ProMenuDesk:
         msg = (
             f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
             f"Top Setup: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
-            f"Auto Score Execution: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
+            f"Auto Score Trade: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
             f"Top Scored Pairs:\n{top_scores_txt}"
         )
         self.send_with_menu(chat_id, msg, with_detail_btn=True)
-
 
     def run_continuous_tick(self, min_score: int = 68):
         if not self.auto_mode or not self.default_chat_id:
@@ -239,15 +242,7 @@ class ProMenuDesk:
             self.send_with_menu(self.default_chat_id, f"⛔ Auto-Scan Stopped: {reason}")
             return
 
-        if hasattr(self.adapter, "get_candidate_pairs"):
-            try:
-                pairs_data = self.adapter.get_candidate_pairs(timeframe=self.timeframe)
-            except TypeError:
-                pairs_data = self.adapter.get_candidate_pairs()
-        else:
-            pairs_data = {}
-
-        ranked = rank_pairs_by_score(pairs_data)
+        ranked = self._get_ranked_pairs()
         top = ranked[0] if ranked else None
         if not top or int(top.get("score", 0)) < min_score:
             return
@@ -256,12 +251,7 @@ class ProMenuDesk:
         if ai_dec.get("action") not in ("CALL", "PUT"):
             return
 
-        tf_meta = (
-            self.adapter.get_timeframe_meta(self.timeframe)
-            if hasattr(self.adapter, "get_timeframe_meta")
-            else {"expiry_sec": 60}
-        )
-        expiry_sec = int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+        expiry_sec = self._get_expiry_sec(ai_dec)
         self._execute_and_log(top, ai_dec, expiry_sec, trigger="auto_loop", chat_id=self.default_chat_id)
 
     def handle_text(self, text: str, chat_id: str):
