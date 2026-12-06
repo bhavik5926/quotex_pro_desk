@@ -11,10 +11,19 @@ from platforms.quotex_adapter import QuotexAdapter
 
 class ProMenuDesk:
     VALID_TIMEFRAMES = ("1M", "3M", "5M", "15M")
+    DEFAULT_MIN_SCORE = 75
 
-    def __init__(self):
+    def __init__(self, min_score: int | None = None):
         self.token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
         self.default_chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
+        env_score = os.getenv("MIN_SCORE_TO_TRADE")
+        resolved_score = (
+            min_score
+            if min_score is not None
+            else (int(env_score) if env_score and env_score.strip().isdigit() else self.DEFAULT_MIN_SCORE)
+        )
+        self.min_score = max(40, min(95, int(resolved_score)))
+
         self.adapters = {
             "quotex": QuotexAdapter(),
             "other": CustomPlatformAdapter(),
@@ -192,6 +201,7 @@ class ProMenuDesk:
                 "max_drawdown_usd": self.max_drawdown_usd,
                 "max_drawdown_pct": self.max_drawdown_pct,
                 "win_rate_pct": self.win_rate_pct,
+                "min_score_filter": self.min_score,
                 "score": top["score"],
                 "timeframe": self.timeframe,
                 "martingale_step_used": step_before,
@@ -204,6 +214,7 @@ class ProMenuDesk:
         self.last_detail_card = (
             f"🔍 FULL SIGNAL & PAIR DETAILS ({trigger.upper()})\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+            f"Min Score Rule: {self.min_score}/100 (All Trades)\n"
             f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
             f"Metrics: {top.get('metrics')}\n"
             f"Quant Note: {top.get('reason')}\n"
@@ -220,7 +231,7 @@ class ProMenuDesk:
         mg_note = f"MG Step {step_before} → Next ${self.guard.stake_usd:.2f}"
         msg = (
             f"🤖 AUTO TRADE ({self.active_platform_key.upper()} | {self.timeframe})\n"
-            f"Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
+            f"Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100 | Min {self.min_score})\n"
             f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
             f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | DD: -${self.max_drawdown_usd:.2f}\n"
             f"{mg_note}"
@@ -246,6 +257,7 @@ class ProMenuDesk:
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
         expiry_sec = self._get_expiry_sec(ai_dec)
         next_st = self.guard.next_stake(self.bankroll)
+        qualifies = int(top.get("score", 0)) >= self.min_score
 
         top_scores_txt = "\n".join(
             f"• {item['pair']}: Score {item['score']}/100 ({item['direction']})"
@@ -255,6 +267,7 @@ class ProMenuDesk:
         self.last_detail_card = (
             f"🔍 SCAN & SETUP DETAILS (SCAN ONLY)\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+            f"Min Score Threshold: {self.min_score}/100 (Qualifies: {'YES' if qualifies else 'NO'})\n"
             f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
             f"Metrics: {top.get('metrics')}\n"
             f"Quant Note: {top.get('reason')}\n"
@@ -267,13 +280,13 @@ class ProMenuDesk:
 
         msg = (
             f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
-            f"Top Setup: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
+            f"Top Setup: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100 | Min {self.min_score})\n"
             f"Auto Score Trade: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
             f"Top Scored Pairs:\n{top_scores_txt}"
         )
         self.send_with_menu(chat_id, msg, with_detail_btn=True)
 
-    def run_continuous_tick(self, min_score: int = 68):
+    def run_continuous_tick(self, min_score: int | None = None):
         if not self.auto_mode or not self.default_chat_id:
             return
         can, reason = self.guard.can_trade(self.bankroll)
@@ -282,9 +295,10 @@ class ProMenuDesk:
             self.send_with_menu(self.default_chat_id, f"⛔ Auto-Scan Stopped: {reason}")
             return
 
+        threshold = self.min_score if min_score is None else int(min_score)
         ranked = self._get_ranked_pairs()
         top = ranked[0] if ranked else None
-        if not top or int(top.get("score", 0)) < min_score:
+        if not top or int(top.get("score", 0)) < threshold:
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
@@ -304,7 +318,7 @@ class ProMenuDesk:
                 f"🚀 Quotex AI Pro Desk Ready!\n"
                 f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}\n"
                 f"Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f} | MG: {self.guard.martingale_step}/{self.guard.max_martingale_steps}\n"
-                f"TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
+                f"Min Score: {self.min_score} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
             )
         elif t == "🎯 Best Pair Scan" or low == "/scan":
             self.run_best_pair_scan(chat_id)
@@ -320,6 +334,7 @@ class ProMenuDesk:
                 chat_id,
                 f"📊 PRO STATUS\n"
                 f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
+                f"Min Score Threshold: {self.min_score}/100 (All Trades)\n"
                 f"Equity: ${self.bankroll:.2f} (Peak: ${self.peak_bankroll:.2f})\n"
                 f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W / {self.loss_count}L | {self.total_trades} Total)\n"
                 f"Max Drawdown: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
@@ -334,7 +349,7 @@ class ProMenuDesk:
                 self.guard.reset_halt(self.bankroll)
             self.send_with_menu(
                 chat_id,
-                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (Equity: ${self.bankroll:.2f}, WR: {self.win_rate_pct:.1f}%, Max DD: -${self.max_drawdown_usd:.2f}).",
+                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (Min Score: {self.min_score} | Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}).",
             )
         elif t == "📈 Recent Trades" or low == "/trades":
             if not self.recent_trades:
@@ -355,6 +370,7 @@ class ProMenuDesk:
                 {
                     "platform": self.active_platform_key,
                     "timeframe": self.timeframe,
+                    "min_score_filter": self.min_score,
                     "bankroll": self.bankroll,
                     "peak_bankroll": self.peak_bankroll,
                     "win_rate_pct": self.win_rate_pct,
