@@ -21,12 +21,18 @@ class ProMenuDesk:
         }
         self.active_platform_key = "quotex"
         self.timeframe = "1M"
-        self.auto_mode = True
+        self.auto_mode = False
         self.bankroll = 200.0
+        self.peak_bankroll = 200.0
+        self.max_drawdown_usd = 0.0
+        self.max_drawdown_pct = 0.0
+        self.total_trades = 0
+        self.win_count = 0
+        self.loss_count = 0
         self.guard = RiskGuard(
             base_stake_usd=2.0,
             martingale_multiplier=2.0,
-            max_martingale_steps=5,
+            max_martingale_steps=8,
             max_daily_loss_usd=200.0,
             halt_on_consecutive_losses=False,
             max_consecutive_losses=3,
@@ -38,6 +44,31 @@ class ProMenuDesk:
     @property
     def adapter(self):
         return self.adapters[self.active_platform_key]
+
+    @property
+    def win_rate_pct(self) -> float:
+        if self.total_trades <= 0:
+            return 0.0
+        return round((self.win_count / self.total_trades) * 100.0, 2)
+
+    def _update_equity_stats(self, result: str, pnl_usd: float):
+        self.total_trades += 1
+        if str(result).upper() == "WIN" or pnl_usd > 0:
+            self.win_count += 1
+        elif str(result).upper() == "LOSS" or pnl_usd < 0:
+            self.loss_count += 1
+
+        if self.bankroll > self.peak_bankroll:
+            self.peak_bankroll = round(self.bankroll, 2)
+
+        dd_usd = round(max(0.0, self.peak_bankroll - self.bankroll), 2)
+        if dd_usd > self.max_drawdown_usd:
+            self.max_drawdown_usd = dd_usd
+
+        if self.peak_bankroll > 0:
+            dd_pct = round((dd_usd / self.peak_bankroll) * 100.0, 2)
+            if dd_pct > self.max_drawdown_pct:
+                self.max_drawdown_pct = dd_pct
 
     def _api(self, method: str, payload: dict) -> dict:
         if not self.token:
@@ -148,6 +179,7 @@ class ProMenuDesk:
         trade.setdefault("timeframe", self.timeframe)
         trade["martingale_step_used"] = step_before
         self.bankroll = round(max(0.0, self.bankroll + trade["pnl_usd"]), 2)
+        self._update_equity_stats(trade.get("result", ""), trade.get("pnl_usd", 0.0))
         self.guard.record_outcome(trade["pnl_usd"], self.bankroll)
         self.recent_trades.append(trade)
 
@@ -156,6 +188,10 @@ class ProMenuDesk:
             {
                 **trade,
                 "bankroll": self.bankroll,
+                "peak_bankroll": self.peak_bankroll,
+                "max_drawdown_usd": self.max_drawdown_usd,
+                "max_drawdown_pct": self.max_drawdown_pct,
+                "win_rate_pct": self.win_rate_pct,
                 "score": top["score"],
                 "timeframe": self.timeframe,
                 "martingale_step_used": step_before,
@@ -175,6 +211,8 @@ class ProMenuDesk:
             f"AI Reason: {ai_dec['reason']}\n"
             f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps})\n"
             f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Equity: ${self.bankroll:.2f}\n"
+            f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W/{self.loss_count}L)\n"
+            f"Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
             f"Next Stake: ${self.guard.stake_usd:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
             f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}"
         )
@@ -184,7 +222,8 @@ class ProMenuDesk:
             f"🤖 AUTO TRADE ({self.active_platform_key.upper()} | {self.timeframe})\n"
             f"Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100)\n"
             f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
-            f"Equity: ${self.bankroll:.2f} | {mg_note}"
+            f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | DD: -${self.max_drawdown_usd:.2f}\n"
+            f"{mg_note}"
         )
         self.send_with_menu(chat_id, msg, with_detail_btn=True)
 
@@ -221,6 +260,7 @@ class ProMenuDesk:
             f"Quant Note: {top.get('reason')}\n"
             f"AI Setup: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
+            f"Win Rate: {self.win_rate_pct:.2f}% | Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
             f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
             f"Equity: ${self.bankroll:.2f} | Daily PnL: {self.guard.daily_pnl:+.2f}$ | Auto: {'ON' if self.auto_mode else 'OFF'}"
         )
@@ -262,8 +302,9 @@ class ProMenuDesk:
             self.send_with_menu(
                 chat_id,
                 f"🚀 Quotex AI Pro Desk Ready!\n"
-                f"Equity: ${self.bankroll:.2f} | Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f}\n"
-                f"MG Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
+                f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}\n"
+                f"Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f} | MG: {self.guard.martingale_step}/{self.guard.max_martingale_steps}\n"
+                f"TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
             )
         elif t == "🎯 Best Pair Scan" or low == "/scan":
             self.run_best_pair_scan(chat_id)
@@ -279,7 +320,9 @@ class ProMenuDesk:
                 chat_id,
                 f"📊 PRO STATUS\n"
                 f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
-                f"Equity: ${self.bankroll:.2f}\n"
+                f"Equity: ${self.bankroll:.2f} (Peak: ${self.peak_bankroll:.2f})\n"
+                f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W / {self.loss_count}L | {self.total_trades} Total)\n"
+                f"Max Drawdown: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
                 f"Base Stake: ${self.guard.base_stake_usd:.2f} | Next Stake: ${self.guard.next_stake(self.bankroll):.2f}\n"
                 f"Martingale Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier}x)\n"
                 f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}\n"
@@ -291,13 +334,13 @@ class ProMenuDesk:
                 self.guard.reset_halt(self.bankroll)
             self.send_with_menu(
                 chat_id,
-                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (Equity: ${self.bankroll:.2f}, Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (Equity: ${self.bankroll:.2f}, WR: {self.win_rate_pct:.1f}%, Max DD: -${self.max_drawdown_usd:.2f}).",
             )
         elif t == "📈 Recent Trades" or low == "/trades":
             if not self.recent_trades:
                 self.send_with_menu(chat_id, "Abhi koi recent trade log nahi hai.")
                 return
-            lines = ["📈 RECENT TRADES:"]
+            lines = [f"📈 RECENT TRADES (WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}):"]
             for tr in self.recent_trades[-6:]:
                 tf_tag = tr.get("timeframe", self.timeframe)
                 mg_s = tr.get("martingale_step_used", 0)
@@ -313,11 +356,15 @@ class ProMenuDesk:
                     "platform": self.active_platform_key,
                     "timeframe": self.timeframe,
                     "bankroll": self.bankroll,
+                    "peak_bankroll": self.peak_bankroll,
+                    "win_rate_pct": self.win_rate_pct,
+                    "max_drawdown_usd": self.max_drawdown_usd,
+                    "max_drawdown_pct": self.max_drawdown_pct,
                     "base_stake_usd": self.guard.base_stake_usd,
                     "next_stake_usd": self.guard.next_stake(self.bankroll),
                     "martingale_step": self.guard.martingale_step,
                     "daily_pnl": self.guard.daily_pnl,
-                    "trades_count": len(self.recent_trades),
+                    "trades_count": self.total_trades,
                 },
             )
             self.send_with_menu(chat_id, f"📄 Google Sheet: {msg} ({'OK' if ok else 'Check URL'})")
