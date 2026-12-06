@@ -2,6 +2,7 @@ import os
 import time
 import requests
 from core.gsheet_logger import push_to_gsheet
+from core.multi_agent_engine import evaluate_multi_agent_setup, generate_sample_candles
 from core.pro_analyst import analyze_top_setup
 from core.risk_guard import RiskGuard
 from core.signal_engine import rank_pairs_by_score
@@ -141,6 +142,29 @@ class ProMenuDesk:
         if cb_id:
             self._api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:180]})
 
+    def _extract_candles(self, pair_name: str, raw_info: Any) -> list[dict]:
+        if isinstance(raw_info, dict):
+            for key in ("candles", "ohlc", "history"):
+                cand = raw_info.get(key)
+                if isinstance(cand, list) and len(cand) >= 6:
+                    return cand
+        if hasattr(self.adapter, "get_candles"):
+            try:
+                cand = self.adapter.get_candles(pair_name, timeframe=self.timeframe)
+                if isinstance(cand, list) and len(cand) >= 6:
+                    return cand
+            except TypeError:
+                try:
+                    cand = self.adapter.get_candles(pair_name)
+                    if isinstance(cand, list) and len(cand) >= 6:
+                        return cand
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        seed_val = sum(ord(ch) for ch in f"{pair_name}:{self.timeframe}:{self.total_trades // 5}")
+        return generate_sample_candles(count=35, start_price=1.0850, seed=seed_val)
+
     def _get_ranked_pairs(self) -> list[dict]:
         if hasattr(self.adapter, "get_candidate_pairs"):
             try:
@@ -149,7 +173,43 @@ class ProMenuDesk:
                 pairs_data = self.adapter.get_candidate_pairs()
         else:
             pairs_data = {}
-        return rank_pairs_by_score(pairs_data)
+
+        base_ranked = rank_pairs_by_score(pairs_data)
+        raw_map = pairs_data if isinstance(pairs_data, dict) else {}
+
+        enriched: list[dict] = []
+        for item in base_ranked:
+            pair_name = str(item.get("pair", ""))
+            raw_info = raw_map.get(pair_name, item)
+            candles = self._extract_candles(pair_name, raw_info)
+            ma = evaluate_multi_agent_setup(
+                pair=pair_name,
+                candles=candles,
+                mg_step=self.guard.martingale_step,
+            )
+
+            base_score = int(item.get("score", 0))
+            ma_score = int(ma.get("score", base_score))
+            # Blend multi-agent score with base quant score when available
+            combined_score = int(round((ma_score * 0.75) + (base_score * 0.25))) if base_score > 0 else ma_score
+
+            action = ma.get("action") if ma.get("action") in ("CALL", "PUT") else item.get("direction", "SKIP")
+            reason_txt = ma.get("reason") or item.get("reason", "")
+
+            enriched.append(
+                {
+                    **item,
+                    "pair": pair_name,
+                    "score": combined_score,
+                    "ma_score": ma_score,
+                    "direction": action,
+                    "reason": reason_txt,
+                    "agents": ma.get("agents", {}),
+                }
+            )
+
+        enriched.sort(key=lambda x: int(x.get("score", 0)), reverse=True)
+        return enriched
 
     def _get_expiry_sec(self, ai_dec: dict) -> int:
         tf_meta = (
@@ -166,10 +226,12 @@ class ProMenuDesk:
             self.send_with_menu(chat_id, "💀 Equity $0.00 ho gaya hai! Simulation test stop.")
             return
 
+        chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction", "CALL")
+
         try:
             trade = self.adapter.execute_order(
                 pair=top["pair"],
-                direction=ai_dec["action"],
+                direction=chosen_action,
                 stake_usd=stake_used,
                 expiry_sec=expiry_sec,
                 auto_mode=True,
@@ -178,7 +240,7 @@ class ProMenuDesk:
         except TypeError:
             trade = self.adapter.execute_order(
                 pair=top["pair"],
-                direction=ai_dec["action"],
+                direction=chosen_action,
                 stake_usd=stake_used,
                 expiry_sec=expiry_sec,
                 auto_mode=True,
@@ -203,6 +265,7 @@ class ProMenuDesk:
                 "win_rate_pct": self.win_rate_pct,
                 "min_score_filter": self.min_score,
                 "score": top["score"],
+                "agents": top.get("agents", {}),
                 "timeframe": self.timeframe,
                 "martingale_step_used": step_before,
                 "next_martingale_step": self.guard.martingale_step,
@@ -215,10 +278,10 @@ class ProMenuDesk:
             f"🔍 FULL SIGNAL & PAIR DETAILS ({trigger.upper()})\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
             f"Min Score Rule: {self.min_score}/100 (All Trades)\n"
-            f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
-            f"Metrics: {top.get('metrics')}\n"
-            f"Quant Note: {top.get('reason')}\n"
-            f"AI Decision: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
+            f"Best Pair: {top['pair']} | Combined Score: {top['score']}/100 (MA: {top.get('ma_score', top['score'])})\n"
+            f"Agents: {top.get('agents')}\n"
+            f"Indicator Note: {top.get('reason')}\n"
+            f"AI Decision: {chosen_action} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
             f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps})\n"
             f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Equity: ${self.bankroll:.2f}\n"
@@ -231,7 +294,7 @@ class ProMenuDesk:
         mg_note = f"MG Step {step_before} → Next ${self.guard.stake_usd:.2f}"
         msg = (
             f"🤖 AUTO TRADE ({self.active_platform_key.upper()} | {self.timeframe})\n"
-            f"Pair: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100 | Min {self.min_score})\n"
+            f"Pair: {top['pair']} → {chosen_action} (Score {top['score']}/100 | Min {self.min_score})\n"
             f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
             f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | DD: -${self.max_drawdown_usd:.2f}\n"
             f"{mg_note}"
@@ -255,6 +318,7 @@ class ProMenuDesk:
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
+        chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction", "SKIP")
         expiry_sec = self._get_expiry_sec(ai_dec)
         next_st = self.guard.next_stake(self.bankroll)
         qualifies = int(top.get("score", 0)) >= self.min_score
@@ -268,10 +332,10 @@ class ProMenuDesk:
             f"🔍 SCAN & SETUP DETAILS (SCAN ONLY)\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
             f"Min Score Threshold: {self.min_score}/100 (Qualifies: {'YES' if qualifies else 'NO'})\n"
-            f"Best Pair: {top['pair']} | Quant Score: {top['score']}/100\n"
-            f"Metrics: {top.get('metrics')}\n"
-            f"Quant Note: {top.get('reason')}\n"
-            f"AI Setup: {ai_dec['action']} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
+            f"Best Pair: {top['pair']} | Combined Score: {top['score']}/100 (MA: {top.get('ma_score', top['score'])})\n"
+            f"Agents: {top.get('agents')}\n"
+            f"Indicator Note: {top.get('reason')}\n"
+            f"AI Setup: {chosen_action} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
             f"Win Rate: {self.win_rate_pct:.2f}% | Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
             f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
@@ -280,7 +344,7 @@ class ProMenuDesk:
 
         msg = (
             f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
-            f"Top Setup: {top['pair']} → {ai_dec['action']} (Score {top['score']}/100 | Min {self.min_score})\n"
+            f"Top Setup: {top['pair']} → {chosen_action} (Score {top['score']}/100 | Min {self.min_score})\n"
             f"Auto Score Trade: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
             f"Top Scored Pairs:\n{top_scores_txt}"
         )
@@ -302,9 +366,11 @@ class ProMenuDesk:
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
-        if ai_dec.get("action") not in ("CALL", "PUT"):
+        chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction")
+        if chosen_action not in ("CALL", "PUT"):
             return
 
+        ai_dec = {**ai_dec, "action": chosen_action}
         expiry_sec = self._get_expiry_sec(ai_dec)
         self._execute_and_log(top, ai_dec, expiry_sec, trigger="auto_loop", chat_id=self.default_chat_id)
 
