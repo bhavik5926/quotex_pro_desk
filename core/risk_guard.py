@@ -3,7 +3,7 @@ class RiskGuard:
         self,
         base_stake_usd: float = 2.0,
         martingale_multiplier: float = 2.0,
-        max_martingale_steps: int = 5,
+        max_martingale_steps: int = 8,
         max_daily_loss_usd: float = 200.0,
         halt_on_consecutive_losses: bool = False,
         max_consecutive_losses: int = 3,
@@ -28,7 +28,6 @@ class RiskGuard:
             return 0.0
         raw_stake = self.base_stake_usd * (self.martingale_multiplier ** self.martingale_step)
         rounded = round(raw_stake, 2)
-        # Never exceed available bankroll
         return round(min(rounded, current_bankroll), 2)
 
     def can_trade(self, current_bankroll: float = 200.0) -> tuple[bool, str]:
@@ -49,12 +48,10 @@ class RiskGuard:
     def record_outcome(self, pnl_usd: float, current_bankroll: float = 200.0):
         self.daily_pnl = round(self.daily_pnl + pnl_usd, 2)
         if pnl_usd > 0:
-            # Win (either base or martingale recovery) -> reset back to regular base stake
             self.consecutive_wins += 1
             self.consecutive_losses = 0
             self.martingale_step = 0
         elif pnl_usd < 0:
-            # Loss -> advance martingale step (up to max_martingale_steps, then reset to base)
             self.consecutive_losses += 1
             self.consecutive_wins = 0
             if self.martingale_step < self.max_martingale_steps:
