@@ -14,11 +14,11 @@ from platforms.quotex_adapter import QuotexAdapter
 
 class ProMenuDesk:
     VALID_TIMEFRAMES = ("1M", "3M", "5M", "15M")
-    SCORE_PRESETS = (80, 82, 83, 86, 90)
+    SCORE_PRESETS = (60, 70, 80, 82, 86)
     STAKE_PRESETS = (1.0, 2.0, 5.0, 10.0)
     MG_STEP_PRESETS = (2, 3, 4, 5)
     MG_MULT_PRESETS = (1.5, 2.0, 2.2)
-    DEFAULT_MIN_SCORE = 82
+    DEFAULT_MIN_SCORE = 60
 
     def __init__(self, min_score: int | None = None):
         self.token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -36,7 +36,7 @@ class ProMenuDesk:
             "other": CustomPlatformAdapter(),
         }
         self.active_platform_key = "quotex"
-        self.timeframe = "3M"
+        self.timeframe = "1M"
         self.auto_mode = False
         self.best_pair_focus = True
 
@@ -91,7 +91,6 @@ class ProMenuDesk:
         st = self.pair_stats.get(pair_name) or {"trades": 0, "wins": 0, "losses": 0, "pnl": 0.0}
         tr = int(st.get("trades", 0) or 0)
         w = int(st.get("wins", 0) or 0)
-        l = int(st.get("losses", 0) or 0)
         pnl = round(float(st.get("pnl", 0.0) or 0.0), 2)
         wr = round((w / tr) * 100.0, 1) if tr > 0 else 0.0
         return tr, w, wr, pnl
@@ -608,10 +607,11 @@ class ProMenuDesk:
             action = ma.get("action") if ma.get("action") in ("CALL", "PUT") else item.get("direction", "SKIP")
             pa_dir = pa.get("pa_direction", "SKIP")
 
+            # Lighter direction adjustments so testing is not over-blocked
             if pa_dir in ("CALL", "PUT") and action in ("CALL", "PUT") and pa_dir != action:
-                combined_score -= 10
+                combined_score -= 5
             elif pa_dir == "SKIP":
-                combined_score -= 6
+                combined_score -= 3
 
             if (
                 base_score > 0
@@ -619,7 +619,7 @@ class ProMenuDesk:
                 and action in ("CALL", "PUT")
                 and item.get("direction") != action
             ):
-                combined_score -= 6
+                combined_score -= 3
 
             p_trades, _, p_wr, p_pnl = self._get_pair_wr(pair_name)
             pair_tag = ""
@@ -631,7 +631,7 @@ class ProMenuDesk:
                     combined_score += 2
                     pair_tag = f" [+{p_pnl:.1f}$]"
                 elif self.best_pair_focus and self.total_trades >= 3 and p_wr < 50.0 and p_pnl < 0:
-                    combined_score -= 5
+                    combined_score -= 4
                     pair_tag = f" [WEAK {p_wr:.0f}%WR]"
 
             combined_score = max(35, min(98, combined_score))
@@ -841,8 +841,11 @@ class ProMenuDesk:
 
         base_threshold = self.min_score if min_score is None else int(min_score)
         mg_step = int(getattr(self.guard, "martingale_step", 0) or 0)
-        effective_threshold = min(96, base_threshold + (4 if mg_step >= 1 else 0))
-        required_conf = 80 if mg_step >= 1 else 75
+        effective_threshold = min(96, base_threshold + (2 if mg_step >= 1 else 0))
+
+        # Relaxed confidence threshold for smooth testing & gradual score tuning
+        base_conf = 70 if mg_step >= 1 else 65
+        required_conf = min(base_conf, max(55, base_threshold - 5))
 
         ranked = self._get_ranked_pairs()
         top = ranked[0] if ranked else None
@@ -875,9 +878,9 @@ class ProMenuDesk:
     def _format_score_status(self) -> str:
         return (
             f"🎚 MIN SCORE TO TRADE\n"
-            f"• Current Min Score: **{self.min_score}/100** (MG 1+ par auto +4 strictness)\n"
-            f"• Active Market Tip: **82–84** | High Precision: **86–90**\n\n"
-            f"Button chunein ya chat mein likho: `score 82`"
+            f"• Current Min Score: **{self.min_score}/100** (MG 1+ par +2)\n"
+            f"• Testing Tip: **60–70** se trades dekhein, phir **80–86** tak badhayein\n\n"
+            f"Button chunein ya chat mein likho: `score 65`"
         )
 
     def _format_mg_status(self) -> str:
@@ -1063,7 +1066,7 @@ class ProMenuDesk:
                 chat_id,
                 f"📊 PRO STATUS (PA + BB/EMA/RSI + Best Pair)\n"
                 f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
-                f"Min Score: {self.min_score}/100 (MG 1+: {min(96, self.min_score + 4)}/100)\n"
+                f"Min Score: {self.min_score}/100 (MG 1+: {min(96, self.min_score + 2)}/100)\n"
                 f"Top Win Pair: {self._best_win_pair_summary()}\n"
                 f"Equity: ${self.bankroll:.2f} (Peak: ${self.peak_bankroll:.2f})\n"
                 f"Session PnL: {self.session_pnl:+.2f}$ | TP: {tp_s} | SL: {sl_s}\n"
@@ -1175,7 +1178,7 @@ class ProMenuDesk:
                         self.awaiting_input = "custom_score"
                         self.answer_callback(cb_id, "Enter custom score")
                         if cid:
-                            self.send_with_menu(cid, "✏️ Custom **Min Score (40-98)** likh kar bhejein (e.g. `82`):")
+                            self.send_with_menu(cid, "✏️ Custom **Min Score (40-98)** likh kar bhejein (e.g. `65`):")
                     elif data_cb.startswith("set_stake:"):
                         st_amount = float(data_cb.split(":", 1)[1])
                         applied_st = self._set_base_stake(st_amount)
