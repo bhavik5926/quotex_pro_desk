@@ -1,3 +1,4 @@
+import math
 import os
 import time
 from typing import Any
@@ -16,7 +17,7 @@ class ProMenuDesk:
     SCORE_PRESETS = (80, 82, 83, 86, 90)
     MG_STEP_PRESETS = (2, 3, 4)
     MG_MULT_PRESETS = (1.5, 2.0, 2.2)
-    DEFAULT_MIN_SCORE = 86
+    DEFAULT_MIN_SCORE = 84
 
     def __init__(self, min_score: int | None = None):
         self.token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -49,13 +50,13 @@ class ProMenuDesk:
         # TP / SL Controls (None = OFF)
         self.take_profit_usd: float | None = 500.0
         self.stop_loss_usd: float | None = 150.0
-        self.awaiting_input: str | None = (
-            None  # "custom_tp" | "custom_sl" | "custom_score" | "custom_mg_steps" | "custom_mg_mult" | None
-        )
+        self.awaiting_input: str | None = None
 
-        # Cooldown after loss to avoid revenge/chop clustering
+        # Cooldowns to prevent chop/revenge clustering
         self.loss_cooldown_sec = 90
         self.last_loss_ts = 0.0
+        self.pair_loss_streaks: dict[str, int] = {}
+        self.pair_cooldown_until: dict[str, float] = {}
 
         self.guard = RiskGuard(
             base_stake_usd=2.0,
@@ -110,13 +111,20 @@ class ProMenuDesk:
         self._sync_guard_stake()
         return clamped
 
-    def _update_equity_stats(self, result: str, pnl_usd: float):
+    def _update_equity_stats(self, result: str, pnl_usd: float, pair_name: str = ""):
         self.total_trades += 1
         if str(result).upper() == "WIN" or pnl_usd > 0:
             self.win_count += 1
+            if pair_name:
+                self.pair_loss_streaks[pair_name] = 0
         elif str(result).upper() == "LOSS" or pnl_usd < 0:
             self.loss_count += 1
             self.last_loss_ts = time.time()
+            if pair_name:
+                streak = self.pair_loss_streaks.get(pair_name, 0) + 1
+                self.pair_loss_streaks[pair_name] = streak
+                if streak >= 2:
+                    self.pair_cooldown_until[pair_name] = time.time() + 300  # 5-min cooldown on pair
 
         if self.bankroll > self.peak_bankroll:
             self.peak_bankroll = round(self.bankroll, 2)
@@ -143,6 +151,223 @@ class ProMenuDesk:
                     f"🛡️ SL GUARD TRIGGERED! Next stake (${next_stake:.2f}) SL limit (-${self.stop_loss_usd:.2f}) tod dega. Current PnL: {pnl:+.2f}$",
                 )
         return False, ""
+
+    @staticmethod
+    def _calc_ema(values: list[float], period: int) -> float:
+        if not values:
+            return 0.0
+        k = 2.0 / (period + 1)
+        ema = values[0]
+        for v in values[1:]:
+            ema = (v * k) + (ema * (1.0 - k))
+        return ema
+
+    @staticmethod
+    def _calc_rsi(closes: list[float], period: int = 14) -> float:
+        if len(closes) < period + 1:
+            return 50.0
+        gains = []
+        losses = []
+        for i in range(-period, 0):
+            diff = closes[i] - closes[i - 1]
+            gains.append(max(0.0, diff))
+            losses.append(max(0.0, -diff))
+        avg_gain = sum(gains) / period
+        avg_loss = sum(losses) / period
+        if avg_loss == 0:
+            return 100.0 if avg_gain > 0 else 50.0
+        rs = avg_gain / avg_loss
+        return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+    def _analyze_price_action_and_indicators(self, candles: list[dict]) -> dict:
+        """
+        Combines Price Action (S/R zones, Trend/EMA, Candle Psychology)
+        with Confirmation Indicators (Bollinger Bands, EMA 9/21, RSI 14).
+        """
+        if not candles or len(candles) < 10:
+            return {
+                "pa_score": 65,
+                "pa_direction": "SKIP",
+                "trend": "UNKNOWN",
+                "sr_note": "Insufficient candles",
+                "candle_pattern": "NONE",
+                "rsi": 50.0,
+                "bb_pos": "MID",
+                "summary": "Insufficient candle history",
+            }
+
+        opens = [float(c.get("open", c.get("o", 0.0))) for c in candles]
+        highs = [float(c.get("high", c.get("h", 0.0))) for c in candles]
+        lows = [float(c.get("low", c.get("l", 0.0))) for c in candles]
+        closes = [float(c.get("close", c.get("c", 0.0))) for c in candles]
+
+        last_o, last_h, last_l, last_c = opens[-1], highs[-1], lows[-1], closes[-1]
+        prev_o, prev_h, prev_l, prev_c = opens[-2], highs[-2], lows[-2], closes[-2]
+
+        # 1. Moving Averages (EMA 9 & EMA 21) -> Trend
+        ema9 = self._calc_ema(closes[-25:], 9)
+        ema21 = self._calc_ema(closes[-35:], 21)
+        ema_spread = abs(ema9 - ema21)
+        avg_range = max(1e-8, sum(highs[-15][i] - lows[-15][i] for i in range(min(15, len(highs)))) / min(15, len(highs)))
+
+        if ema9 > ema21 and last_c > ema9 and ema_spread > avg_range * 0.12:
+            trend = "UPTREND"
+        elif ema9 < ema21 and last_c < ema9 and ema_spread > avg_range * 0.12:
+            trend = "DOWNTREND"
+        else:
+            trend = "SIDEWAYS"
+
+        # 2. Support & Resistance (last 24 completed candles)
+        lookback_h = highs[-25:-1] if len(highs) >= 25 else highs[:-1]
+        lookback_l = lows[-25:-1] if len(lows) >= 25 else lows[:-1]
+        resistance = max(lookback_h) if lookback_h else last_h
+        support = min(lookback_l) if lookback_l else last_l
+        sr_span = max(1e-8, resistance - support)
+        dist_to_res = (resistance - last_c) / sr_span
+        dist_to_sup = (last_c - support) / sr_span
+
+        near_support = dist_to_sup <= 0.16
+        near_resistance = dist_to_res <= 0.16
+
+        # 3. Candlestick Psychology (Engulfing, Rejection Wick, Momentum Body)
+        body = abs(last_c - last_o)
+        total_wick = max(1e-8, last_h - last_l)
+        upper_wick = last_h - max(last_o, last_c)
+        lower_wick = min(last_o, last_c) - last_l
+        body_ratio = body / total_wick
+
+        bullish_engulf = (
+            prev_c < prev_o and last_c > last_o and last_c >= prev_o and last_o <= prev_c and body > abs(prev_c - prev_o)
+        )
+        bearish_engulf = (
+            prev_c > prev_o and last_c < last_o and last_c <= prev_o and last_o >= prev_c and body > abs(prev_c - prev_o)
+        )
+        bullish_pin = lower_wick >= (body * 1.8) and upper_wick <= (body * 0.7) and total_wick >= avg_range * 0.5
+        bearish_pin = upper_wick >= (body * 1.8) and lower_wick <= (body * 0.7) and total_wick >= avg_range * 0.5
+        doji_chop = body_ratio < 0.18
+
+        candle_pattern = "NEUTRAL"
+        if bullish_engulf:
+            candle_pattern = "BULL_ENGULF"
+        elif bearish_engulf:
+            candle_pattern = "BEAR_ENGULF"
+        elif bullish_pin:
+            candle_pattern = "BULL_REJECTION_WICK"
+        elif bearish_pin:
+            candle_pattern = "BEAR_REJECTION_WICK"
+        elif doji_chop:
+            candle_pattern = "DOJI_CHOP"
+        elif last_c > last_o and body_ratio >= 0.55:
+            candle_pattern = "BULL_MOMENTUM"
+        elif last_c < last_o and body_ratio >= 0.55:
+            candle_pattern = "BEAR_MOMENTUM"
+
+        # 4. Bollinger Bands (20, 2)
+        bb_slice = closes[-20:] if len(closes) >= 20 else closes
+        sma20 = sum(bb_slice) / len(bb_slice)
+        variance = sum((x - sma20) ** 2 for x in bb_slice) / len(bb_slice)
+        std20 = math.sqrt(variance)
+        bb_upper = sma20 + (2.0 * std20)
+        bb_lower = sma20 - (2.0 * std20)
+        bb_width = (bb_upper - bb_lower) / max(1e-8, sma20)
+        bb_squeeze = bb_width < 0.0008
+
+        if last_c >= bb_upper * 0.9995:
+            bb_pos = "UPPER_BAND"
+        elif last_c <= bb_lower * 1.0005:
+            bb_pos = "LOWER_BAND"
+        elif last_c > sma20:
+            bb_pos = "UPPER_HALF"
+        else:
+            bb_pos = "LOWER_HALF"
+
+        # 5. RSI (14)
+        rsi = self._calc_rsi(closes, 14)
+
+        # Score CALL vs PUT confluence
+        call_pts = 50
+        put_pts = 50
+
+        if trend == "UPTREND":
+            call_pts += 14
+            put_pts -= 10
+        elif trend == "DOWNTREND":
+            put_pts += 14
+            call_pts -= 10
+        else:
+            call_pts -= 6
+            put_pts -= 6
+
+        # S/R logic: bounce from S/R is good; buying right into resistance is bad
+        if near_support:
+            call_pts += 12
+            put_pts -= 14
+        if near_resistance:
+            put_pts += 12
+            call_pts -= 14
+
+        # Candle psychology points
+        if candle_pattern in ("BULL_ENGULF", "BULL_REJECTION_WICK"):
+            call_pts += 14
+            put_pts -= 10
+        elif candle_pattern == "BULL_MOMENTUM":
+            call_pts += 8
+        elif candle_pattern in ("BEAR_ENGULF", "BEAR_REJECTION_WICK"):
+            put_pts += 14
+            call_pts -= 10
+        elif candle_pattern == "BEAR_MOMENTUM":
+            put_pts += 8
+        elif candle_pattern == "DOJI_CHOP":
+            call_pts -= 12
+            put_pts -= 12
+
+        # BB + RSI confluence
+        if bb_pos == "LOWER_BAND" and rsi <= 34:
+            call_pts += 12
+        elif bb_pos == "UPPER_BAND" and rsi >= 66:
+            put_pts += 12
+
+        if trend == "UPTREND" and 48 <= rsi <= 68:
+            call_pts += 8
+        elif trend == "DOWNTREND" and 32 <= rsi <= 52:
+            put_pts += 8
+
+        # Avoid chasing extreme overbought/oversold in same direction
+        if rsi >= 74:
+            call_pts -= 14
+        elif rsi <= 26:
+            put_pts -= 14
+
+        if bb_squeeze:
+            call_pts -= 8
+            put_pts -= 8
+
+        if call_pts >= put_pts and call_pts >= 62:
+            pa_dir = "CALL"
+            pa_score = max(40, min(98, call_pts))
+        elif put_pts > call_pts and put_pts >= 62:
+            pa_dir = "PUT"
+            pa_score = max(40, min(98, put_pts))
+        else:
+            pa_dir = "SKIP"
+            pa_score = max(40, min(75, max(call_pts, put_pts)))
+
+        sr_note = (
+            "Near Support"
+            if near_support
+            else ("Near Resistance" if near_resistance else f"Mid-Zone ({int(dist_to_sup*100)}% S / {int(dist_to_res*100)}% R)")
+        )
+        summary = f"Trend:{trend} | SR:{sr_note} | Candle:{candle_pattern} | RSI:{rsi} | BB:{bb_pos}"
+        return {
+            "pa_score": pa_score,
+            "pa_direction": pa_dir,
+            "trend": trend,
+            "sr_note": sr_note,
+            "candle_pattern": candle_pattern,
+            "rsi": rsi,
+            "bb_pos": bb_pos,
+            "summary": summary,
+        }
 
     def _api(self, method: str, payload: dict) -> dict:
         if not self.token:
@@ -307,10 +532,15 @@ class ProMenuDesk:
 
         base_ranked = rank_pairs_by_score(pairs_data)
         raw_map = pairs_data if isinstance(pairs_data, dict) else {}
+        now_ts = time.time()
 
         enriched: list[dict] = []
         for item in base_ranked:
             pair_name = str(item.get("pair", ""))
+            # Skip pair temporarily if it hit 2 consecutive losses
+            if self.pair_cooldown_until.get(pair_name, 0.0) > now_ts:
+                continue
+
             raw_info = raw_map.get(pair_name, item)
             candles = self._extract_candles(pair_name, raw_info)
             ma = evaluate_multi_agent_setup(
@@ -318,21 +548,37 @@ class ProMenuDesk:
                 candles=candles,
                 mg_step=self.guard.martingale_step,
             )
+            pa = self._analyze_price_action_and_indicators(candles)
 
             base_score = int(item.get("score", 0))
             ma_score = int(ma.get("score", base_score))
-            combined_score = int(round((ma_score * 0.75) + (base_score * 0.25))) if base_score > 0 else ma_score
+            pa_score = int(pa.get("pa_score", ma_score))
+
+            # Blend: 45% Multi-Agent + 35% Price Action/Indicators + 20% Base Quant
+            if base_score > 0:
+                combined_score = int(round((ma_score * 0.45) + (pa_score * 0.35) + (base_score * 0.20)))
+            else:
+                combined_score = int(round((ma_score * 0.55) + (pa_score * 0.45)))
 
             action = ma.get("action") if ma.get("action") in ("CALL", "PUT") else item.get("direction", "SKIP")
-            reason_txt = ma.get("reason") or item.get("reason", "")
+            pa_dir = pa.get("pa_direction", "SKIP")
 
-            engines_agree = (
-                base_score == 0
-                or item.get("direction") not in ("CALL", "PUT")
-                or item.get("direction") == action
-            )
-            if not engines_agree:
-                combined_score = min(combined_score, self.min_score - 5)
+            # Confluence penalties if Price Action or Base engine contradicts direction
+            if pa_dir in ("CALL", "PUT") and action in ("CALL", "PUT") and pa_dir != action:
+                combined_score -= 10
+            elif pa_dir == "SKIP":
+                combined_score -= 6
+
+            if (
+                base_score > 0
+                and item.get("direction") in ("CALL", "PUT")
+                and action in ("CALL", "PUT")
+                and item.get("direction") != action
+            ):
+                combined_score -= 6
+
+            combined_score = max(35, min(98, combined_score))
+            reason_txt = f"{pa['summary']} | {ma.get('reason') or item.get('reason', '')}"
 
             enriched.append(
                 {
@@ -340,6 +586,8 @@ class ProMenuDesk:
                     "pair": pair_name,
                     "score": combined_score,
                     "ma_score": ma_score,
+                    "pa_score": pa_score,
+                    "pa_summary": pa["summary"],
                     "direction": action,
                     "reason": reason_txt,
                     "agents": ma.get("agents", {}),
@@ -395,7 +643,7 @@ class ProMenuDesk:
         trade.setdefault("timeframe", self.timeframe)
         trade["martingale_step_used"] = step_before
         self.bankroll = round(max(0.0, self.bankroll + trade["pnl_usd"]), 2)
-        self._update_equity_stats(trade.get("result", ""), trade.get("pnl_usd", 0.0))
+        self._update_equity_stats(trade.get("result", ""), trade.get("pnl_usd", 0.0), pair_name=top["pair"])
         self.guard.record_outcome(trade["pnl_usd"], self.bankroll)
         self.recent_trades.append(trade)
 
@@ -423,26 +671,24 @@ class ProMenuDesk:
         sl_txt = f"-${self.stop_loss_usd:.0f}" if self.stop_loss_usd is not None else "OFF"
 
         self.last_detail_card = (
-            f"🔍 FULL SIGNAL & PAIR DETAILS ({trigger.upper()})\n"
+            f"🔍 FULL SIGNAL & PA DETAILS ({trigger.upper()})\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
-            f"Min Score Rule: {self.min_score}/100 (All Trades)\n"
-            f"Best Pair: {top['pair']} | Combined Score: {top['score']}/100 (MA: {top.get('ma_score', top['score'])})\n"
+            f"Best Pair: {top['pair']} | Score: {top['score']}/100 (MA: {top.get('ma_score')} | PA: {top.get('pa_score')})\n"
+            f"PA & Indicators: {top.get('pa_summary', 'N/A')}\n"
             f"Agents: {top.get('agents')}\n"
-            f"Indicator Note: {top.get('reason')}\n"
             f"AI Decision: {chosen_action} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
             f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps} | {self.guard.martingale_multiplier:g}x)\n"
             f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Equity: ${self.bankroll:.2f}\n"
             f"Session PnL: {self.session_pnl:+.2f}$ (TP: {tp_txt} | SL: {sl_txt})\n"
             f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W/{self.loss_count}L)\n"
-            f"Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
             f"Next Stake: ${self.guard.stake_usd:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})"
         )
 
         mg_note = f"MG Step {step_before} → Next ${self.guard.stake_usd:.2f}"
         msg = (
             f"🤖 AUTO TRADE ({self.active_platform_key.upper()} | {self.timeframe})\n"
-            f"Pair: {top['pair']} → {chosen_action} (Score {top['score']}/100 | Min {self.min_score})\n"
+            f"Pair: {top['pair']} → {chosen_action} (Score {top['score']}/100 | PA {top.get('pa_score')})\n"
             f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
             f"Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$ | WR: {self.win_rate_pct:.1f}%\n"
             f"{mg_note}"
@@ -478,20 +724,19 @@ class ProMenuDesk:
         qualifies = int(top.get("score", 0)) >= self.min_score
 
         top_scores_txt = "\n".join(
-            f"• {item['pair']}: Score {item['score']}/100 ({item['direction']})"
+            f"• {item['pair']}: Score {item['score']} (PA {item.get('pa_score')}) → {item['direction']}"
             for item in ranked[:4]
         )
 
         self.last_detail_card = (
-            f"🔍 SCAN & SETUP DETAILS (SCAN ONLY)\n"
+            f"🔍 SCAN & PA CONFLUENCE DETAILS\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
             f"Min Score Threshold: {self.min_score}/100 (Qualifies: {'YES' if qualifies else 'NO'})\n"
-            f"Best Pair: {top['pair']} | Combined Score: {top['score']}/100 (MA: {top.get('ma_score', top['score'])})\n"
+            f"Best Pair: {top['pair']} | Score: {top['score']}/100 (MA: {top.get('ma_score')} | PA: {top.get('pa_score')})\n"
+            f"PA & Indicators: {top.get('pa_summary', 'N/A')}\n"
             f"Agents: {top.get('agents')}\n"
-            f"Indicator Note: {top.get('reason')}\n"
             f"AI Setup: {chosen_action} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
-            f"Win Rate: {self.win_rate_pct:.2f}% | Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
             f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps} | {self.guard.martingale_multiplier:g}x)\n"
             f"Equity: ${self.bankroll:.2f} | Session PnL: {self.session_pnl:+.2f}$ | Auto: {'ON' if self.auto_mode else 'OFF'}"
         )
@@ -499,7 +744,8 @@ class ProMenuDesk:
         msg = (
             f"🎯 BEST PAIR SCAN ({self.active_platform_key.upper()} | {self.timeframe})\n"
             f"Top Setup: {top['pair']} → {chosen_action} (Score {top['score']}/100 | Min {self.min_score})\n"
-            f"Auto Score Trade: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
+            f"PA Check: {top.get('pa_summary', 'N/A')}\n"
+            f"Auto Mode: {'ON' if self.auto_mode else 'OFF'} | Next Stake: ${next_st:.2f}\n\n"
             f"Top Scored Pairs:\n{top_scores_txt}"
         )
         self.send_with_menu(chat_id, msg, with_detail_btn=True)
@@ -524,14 +770,19 @@ class ProMenuDesk:
             self.send_with_menu(self.default_chat_id, f"⛔ Auto-Scan Stopped: {reason}")
             return
 
-        threshold = self.min_score if min_score is None else int(min_score)
+        base_threshold = self.min_score if min_score is None else int(min_score)
+        # MG Step-Aware Strictness: require +4 score & higher confidence during MG recovery
+        mg_step = int(getattr(self.guard, "martingale_step", 0) or 0)
+        effective_threshold = min(96, base_threshold + (4 if mg_step >= 1 else 0))
+        required_conf = 80 if mg_step >= 1 else 75
+
         ranked = self._get_ranked_pairs()
         top = ranked[0] if ranked else None
-        if not top or int(top.get("score", 0)) < threshold:
+        if not top or int(top.get("score", 0)) < effective_threshold:
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
-        if int(ai_dec.get("confidence", 0)) < 75:
+        if int(ai_dec.get("confidence", 0)) < required_conf:
             return
 
         chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction")
@@ -556,8 +807,8 @@ class ProMenuDesk:
     def _format_score_status(self) -> str:
         return (
             f"🎚 MIN SCORE TO TRADE\n"
-            f"• Current Min Score: **{self.min_score}/100**\n"
-            f"• Volatile / Active Market Tip: **82–83** | Strict Quality: **86–90**\n\n"
+            f"• Current Min Score: **{self.min_score}/100** (MG 1+ par auto +4 strictness)\n"
+            f"• Active Market Tip: **82–84** | High Precision: **86–90**\n\n"
             f"Button chunein ya chat mein likho: `score 83`"
         )
 
@@ -578,7 +829,6 @@ class ProMenuDesk:
         t = (text or "").strip()
         low = t.lower().split("@")[0].strip()
 
-        # Handle custom TP / SL / Score / MG inputs
         if self.awaiting_input in ("custom_tp", "custom_sl", "custom_score", "custom_mg_steps", "custom_mg_mult"):
             mode = self.awaiting_input
             self.awaiting_input = None
@@ -627,7 +877,6 @@ class ProMenuDesk:
                 self.send_with_menu(chat_id, "⚠️ Invalid value. Dobara button se try karein.")
                 return
 
-        # Quick text commands: "tp 600", "sl 120", "score 83", "mg 3", "mult 2.0"
         if low.startswith("tp "):
             try:
                 val = round(float(low.split()[1].replace("$", "")), 2)
@@ -686,7 +935,7 @@ class ProMenuDesk:
             sl_s = f"-${self.stop_loss_usd:.0f}" if self.stop_loss_usd is not None else "OFF"
             self.send_with_menu(
                 chat_id,
-                f"🚀 Quotex AI Pro Desk Ready!\n"
+                f"🚀 Quotex AI Pro Desk Ready (PA + Indicators Active)!\n"
                 f"Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$ | WR: {self.win_rate_pct:.1f}%\n"
                 f"Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f} | MG: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier:g}x)\n"
                 f"TP: {tp_s} | SL: {sl_s} | Min Score: {self.min_score} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
@@ -711,9 +960,9 @@ class ProMenuDesk:
             sl_s = f"-${self.stop_loss_usd:.2f}" if self.stop_loss_usd is not None else "OFF"
             self.send_with_menu(
                 chat_id,
-                f"📊 PRO STATUS\n"
+                f"📊 PRO STATUS (PA + BB/EMA/RSI)\n"
                 f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
-                f"Min Score Threshold: {self.min_score}/100 (All Trades)\n"
+                f"Min Score: {self.min_score}/100 (MG 1+: {min(96, self.min_score + 4)}/100)\n"
                 f"Equity: ${self.bankroll:.2f} (Peak: ${self.peak_bankroll:.2f})\n"
                 f"Session PnL: {self.session_pnl:+.2f}$ | TP: {tp_s} | SL: {sl_s}\n"
                 f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W / {self.loss_count}L | {self.total_trades} Total)\n"
