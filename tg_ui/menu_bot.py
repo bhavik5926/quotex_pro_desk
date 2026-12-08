@@ -248,7 +248,11 @@ class ProMenuDesk:
         ema9 = self._calc_ema(closes[-25:], 9)
         ema21 = self._calc_ema(closes[-35:], 21)
         ema_spread = abs(ema9 - ema21)
-        avg_range = max(1e-8, sum(highs[-15][i] - lows[-15][i] for i in range(min(15, len(highs)))) / min(15, len(highs)))
+
+        h_win = highs[-15:] if len(highs) >= 15 else highs
+        l_win = lows[-15:] if len(lows) >= 15 else lows
+        win_len = max(1, min(len(h_win), len(l_win)))
+        avg_range = max(1e-8, sum(h_win[i] - l_win[i] for i in range(win_len)) / win_len)
 
         if ema9 > ema21 and last_c > ema9 and ema_spread > avg_range * 0.12:
             trend = "UPTREND"
@@ -617,7 +621,6 @@ class ProMenuDesk:
             ):
                 combined_score -= 6
 
-            # Best-Win-Pair Priority Boost / Penalty
             p_trades, _, p_wr, p_pnl = self._get_pair_wr(pair_name)
             pair_tag = ""
             if p_trades >= 2:
