@@ -13,7 +13,8 @@ from platforms.quotex_adapter import QuotexAdapter
 
 class ProMenuDesk:
     VALID_TIMEFRAMES = ("1M", "3M", "5M", "15M")
-    DEFAULT_MIN_SCORE = 86  # Stricter threshold for 70%+ target win rate
+    SCORE_PRESETS = (80, 82, 83, 86, 90)
+    DEFAULT_MIN_SCORE = 86
 
     def __init__(self, min_score: int | None = None):
         self.token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -24,14 +25,14 @@ class ProMenuDesk:
             if min_score is not None
             else (int(env_score) if env_score and env_score.strip().isdigit() else self.DEFAULT_MIN_SCORE)
         )
-        self.min_score = max(40, min(95, int(resolved_score)))
+        self.min_score = max(40, min(98, int(resolved_score)))
 
         self.adapters = {
             "quotex": QuotexAdapter(),
             "other": CustomPlatformAdapter(),
         }
         self.active_platform_key = "quotex"
-        self.timeframe = "3M"  # Default locked to 3M
+        self.timeframe = "3M"
         self.auto_mode = False
 
         self.bankroll = 200.0
@@ -46,7 +47,7 @@ class ProMenuDesk:
         # TP / SL Controls (None = OFF)
         self.take_profit_usd: float | None = 500.0
         self.stop_loss_usd: float | None = 150.0
-        self.awaiting_input: str | None = None  # "custom_tp" | "custom_sl" | None
+        self.awaiting_input: str | None = None  # "custom_tp" | "custom_sl" | "custom_score" | None
 
         # Cooldown after loss to avoid revenge/chop clustering
         self.loss_cooldown_sec = 90
@@ -55,7 +56,7 @@ class ProMenuDesk:
         self.guard = RiskGuard(
             base_stake_usd=2.0,
             martingale_multiplier=2.0,
-            max_martingale_steps=3,  # Hard cap at 3 steps (prevents 8-step wipeout)
+            max_martingale_steps=3,
             max_daily_loss_usd=150.0,
             halt_on_consecutive_losses=False,
             max_consecutive_losses=3,
@@ -130,9 +131,10 @@ class ProMenuDesk:
         return {
             "keyboard": [
                 [{"text": "🎯 Best Pair Scan"}, {"text": "📊 Pro Status"}],
-                [{"text": "⏱ Timeframe"}, {"text": "🤖 Auto Mode"}],
-                [{"text": "🎯 TP / SL"}, {"text": "📈 Recent Trades"}],
-                [{"text": "📄 Sheet Sync"}, {"text": "🌐 Platforms"}],
+                [{"text": "⏱ Timeframe"}, {"text": "🎚 Min Score"}],
+                [{"text": "🤖 Auto Mode"}, {"text": "🎯 TP / SL"}],
+                [{"text": "📈 Recent Trades"}, {"text": "📄 Sheet Sync"}],
+                [{"text": "🌐 Platforms"}],
             ],
             "resize_keyboard": True,
             "is_persistent": True,
@@ -144,6 +146,18 @@ class ProMenuDesk:
             mark = "✅ " if tf == self.timeframe else ""
             row.append({"text": f"{mark}{tf}", "callback_data": f"set_tf:{tf}"})
         return {"inline_keyboard": [row]}
+
+    def score_inline_keyboard(self) -> dict:
+        preset_row = []
+        for sc in self.SCORE_PRESETS:
+            mark = "✅ " if sc == self.min_score else ""
+            preset_row.append({"text": f"{mark}{sc}", "callback_data": f"set_score:{sc}"})
+        return {
+            "inline_keyboard": [
+                preset_row,
+                [{"text": "✏️ Custom Score (40-98)", "callback_data": "ask_score"}],
+            ]
+        }
 
     def tpsl_inline_keyboard(self) -> dict:
         return {
@@ -171,6 +185,7 @@ class ProMenuDesk:
         text: str,
         with_detail_btn: bool = False,
         tf_picker: bool = False,
+        score_picker: bool = False,
         tpsl_picker: bool = False,
     ):
         target = str(chat_id or self.default_chat_id).strip()
@@ -183,6 +198,8 @@ class ProMenuDesk:
         }
         if tf_picker:
             payload["reply_markup"] = self.timeframe_inline_keyboard()
+        elif score_picker:
+            payload["reply_markup"] = self.score_inline_keyboard()
         elif tpsl_picker:
             payload["reply_markup"] = self.tpsl_inline_keyboard()
         elif with_detail_btn:
@@ -250,7 +267,6 @@ class ProMenuDesk:
             action = ma.get("action") if ma.get("action") in ("CALL", "PUT") else item.get("direction", "SKIP")
             reason_txt = ma.get("reason") or item.get("reason", "")
 
-            # Strict filter for 70%+ win-rate target: require both engines to agree & meet high score
             engines_agree = (
                 base_score == 0
                 or item.get("direction") not in ("CALL", "PUT")
@@ -374,7 +390,6 @@ class ProMenuDesk:
         )
         self.send_with_menu(chat_id, msg, with_detail_btn=True)
 
-        # Post-trade TP / SL check
         hit_after, hit_after_msg = self._check_tp_sl(next_stake=0.0)
         if hit_after:
             self.auto_mode = False
@@ -434,7 +449,6 @@ class ProMenuDesk:
         if not self.auto_mode or not self.default_chat_id:
             return
 
-        # Cooldown check after a loss
         if self.last_loss_ts > 0 and (time.time() - self.last_loss_ts) < self.loss_cooldown_sec:
             return
 
@@ -458,7 +472,6 @@ class ProMenuDesk:
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
-        # Require AI confidence >= 75% for 70%+ win-rate goal
         if int(ai_dec.get("confidence", 0)) < 75:
             return
 
@@ -481,33 +494,47 @@ class ProMenuDesk:
             f"Preset button dabao ya chat mein likho: `TP 750` / `SL 150`"
         )
 
+    def _format_score_status(self) -> str:
+        return (
+            f"🎚 MIN SCORE TO TRADE\n"
+            f"• Current Min Score: **{self.min_score}/100**\n"
+            f"• Volatile / Active Market Tip: **82–83** | Strict Quality: **86–90**\n\n"
+            f"Button chunein ya chat mein likho: `score 83`"
+        )
+
     def handle_text(self, text: str, chat_id: str):
         t = (text or "").strip()
         low = t.lower().split("@")[0].strip()
 
-        # Handle custom TP / SL numeric input
-        if self.awaiting_input in ("custom_tp", "custom_sl"):
-            cleaned = low.replace("$", "").replace("+", "").replace("-", "").strip()
+        # Handle custom TP / SL / Score numeric input
+        if self.awaiting_input in ("custom_tp", "custom_sl", "custom_score"):
+            mode = self.awaiting_input
+            self.awaiting_input = None
+            cleaned = low.replace("$", "").replace("+", "").replace("-", "").replace("%", "").strip()
             try:
+                if mode == "custom_score":
+                    sc_val = int(float(cleaned))
+                    if not (40 <= sc_val <= 98):
+                        raise ValueError
+                    self.min_score = sc_val
+                    self.send_with_menu(chat_id, f"✅ Min Score set to **{self.min_score}/100**.")
+                    return
                 val = round(float(cleaned), 2)
                 if val <= 0:
                     raise ValueError
-                if self.awaiting_input == "custom_tp":
+                if mode == "custom_tp":
                     self.take_profit_usd = val
-                    self.awaiting_input = None
                     self.send_with_menu(chat_id, f"✅ Take Profit set to **+${val:.2f}** (Session PnL: {self.session_pnl:+.2f}$).")
-                else:
+                elif mode == "custom_sl":
                     self.stop_loss_usd = val
                     self.guard.max_daily_loss_usd = val
-                    self.awaiting_input = None
                     self.send_with_menu(chat_id, f"✅ Stop Loss set to **-${val:.2f}** (Session PnL: {self.session_pnl:+.2f}$).")
                 return
             except ValueError:
-                self.awaiting_input = None
-                self.send_with_menu(chat_id, "⚠️ Invalid number. Dobara `🎯 TP / SL` se try karein (e.g., 500).")
+                self.send_with_menu(chat_id, "⚠️ Invalid value. Dobara button se try karein.")
                 return
 
-        # Quick text commands: "tp 600" or "sl 120"
+        # Quick text commands: "tp 600", "sl 120", "score 83"
         if low.startswith("tp "):
             try:
                 val = round(float(low.split()[1].replace("$", "")), 2)
@@ -524,6 +551,15 @@ class ProMenuDesk:
                     self.stop_loss_usd = val
                     self.guard.max_daily_loss_usd = val
                     self.send_with_menu(chat_id, f"✅ Stop Loss updated to **-${val:.2f}**.")
+                    return
+            except Exception:
+                pass
+        elif low.startswith("score "):
+            try:
+                sc_val = int(float(low.split()[1]))
+                if 40 <= sc_val <= 98:
+                    self.min_score = sc_val
+                    self.send_with_menu(chat_id, f"✅ Min Score updated to **{self.min_score}/100**.")
                     return
             except Exception:
                 pass
@@ -546,6 +582,8 @@ class ProMenuDesk:
                 f"⏱ Timeframe Chunein (Active: {self.timeframe})\nOptions: 1M, 3M, 5M, 15M",
                 tf_picker=True,
             )
+        elif t == "🎚 Min Score" or low in ("/score", "/minscore"):
+            self.send_with_menu(chat_id, self._format_score_status(), score_picker=True)
         elif t == "🎯 TP / SL" or low in ("/tpsl", "/tp", "/sl"):
             self.send_with_menu(chat_id, self._format_tpsl_status(), tpsl_picker=True)
         elif t == "📊 Pro Status" or low == "/status":
@@ -657,6 +695,17 @@ class ProMenuDesk:
                                     cid,
                                     f"⏱ Timeframe updated to **{self.timeframe}**.",
                                 )
+                    elif data_cb.startswith("set_score:"):
+                        sc_val = int(data_cb.split(":", 1)[1])
+                        self.min_score = max(40, min(98, sc_val))
+                        self.answer_callback(cb_id, f"Min Score set to {self.min_score}")
+                        if cid:
+                            self.send_with_menu(cid, f"🎚 Min Score set to **{self.min_score}/100**.")
+                    elif data_cb == "ask_score":
+                        self.awaiting_input = "custom_score"
+                        self.answer_callback(cb_id, "Enter custom score")
+                        if cid:
+                            self.send_with_menu(cid, "✏️ Custom **Min Score (40-98)** likh kar bhejein (e.g. `82`):")
                     elif data_cb.startswith("set_tp:"):
                         val = float(data_cb.split(":", 1)[1])
                         self.take_profit_usd = val
