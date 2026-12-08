@@ -1,5 +1,6 @@
 import os
 import time
+from typing import Any
 import requests
 from core.gsheet_logger import push_to_gsheet
 from core.multi_agent_engine import evaluate_multi_agent_setup, generate_sample_candles
@@ -12,7 +13,7 @@ from platforms.quotex_adapter import QuotexAdapter
 
 class ProMenuDesk:
     VALID_TIMEFRAMES = ("1M", "3M", "5M", "15M")
-    DEFAULT_MIN_SCORE = 75
+    DEFAULT_MIN_SCORE = 86  # Stricter threshold for 70%+ target win rate
 
     def __init__(self, min_score: int | None = None):
         self.token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -30,20 +31,32 @@ class ProMenuDesk:
             "other": CustomPlatformAdapter(),
         }
         self.active_platform_key = "quotex"
-        self.timeframe = "1M"
+        self.timeframe = "3M"  # Default locked to 3M
         self.auto_mode = False
+
         self.bankroll = 200.0
+        self.session_start_bankroll = 200.0
         self.peak_bankroll = 200.0
         self.max_drawdown_usd = 0.0
         self.max_drawdown_pct = 0.0
         self.total_trades = 0
         self.win_count = 0
         self.loss_count = 0
+
+        # TP / SL Controls (None = OFF)
+        self.take_profit_usd: float | None = 500.0
+        self.stop_loss_usd: float | None = 150.0
+        self.awaiting_input: str | None = None  # "custom_tp" | "custom_sl" | None
+
+        # Cooldown after loss to avoid revenge/chop clustering
+        self.loss_cooldown_sec = 90
+        self.last_loss_ts = 0.0
+
         self.guard = RiskGuard(
             base_stake_usd=2.0,
             martingale_multiplier=2.0,
-            max_martingale_steps=8,
-            max_daily_loss_usd=200.0,
+            max_martingale_steps=3,  # Hard cap at 3 steps (prevents 8-step wipeout)
+            max_daily_loss_usd=150.0,
             halt_on_consecutive_losses=False,
             max_consecutive_losses=3,
         )
@@ -61,12 +74,17 @@ class ProMenuDesk:
             return 0.0
         return round((self.win_count / self.total_trades) * 100.0, 2)
 
+    @property
+    def session_pnl(self) -> float:
+        return round(self.bankroll - self.session_start_bankroll, 2)
+
     def _update_equity_stats(self, result: str, pnl_usd: float):
         self.total_trades += 1
         if str(result).upper() == "WIN" or pnl_usd > 0:
             self.win_count += 1
         elif str(result).upper() == "LOSS" or pnl_usd < 0:
             self.loss_count += 1
+            self.last_loss_ts = time.time()
 
         if self.bankroll > self.peak_bankroll:
             self.peak_bankroll = round(self.bankroll, 2)
@@ -79,6 +97,20 @@ class ProMenuDesk:
             dd_pct = round((dd_usd / self.peak_bankroll) * 100.0, 2)
             if dd_pct > self.max_drawdown_pct:
                 self.max_drawdown_pct = dd_pct
+
+    def _check_tp_sl(self, next_stake: float = 0.0) -> tuple[bool, str]:
+        pnl = self.session_pnl
+        if self.take_profit_usd is not None and pnl >= self.take_profit_usd:
+            return True, f"🎯 TAKE PROFIT HIT! Session PnL: {pnl:+.2f}$ (Target: +${self.take_profit_usd:.2f})"
+        if self.stop_loss_usd is not None:
+            if pnl <= -abs(self.stop_loss_usd):
+                return True, f"🛑 STOP LOSS HIT! Session PnL: {pnl:+.2f}$ (Limit: -${self.stop_loss_usd:.2f})"
+            if next_stake > 0 and (pnl - next_stake) < -abs(self.stop_loss_usd):
+                return (
+                    True,
+                    f"🛡️ SL GUARD TRIGGERED! Next stake (${next_stake:.2f}) SL limit (-${self.stop_loss_usd:.2f}) tod dega. Current PnL: {pnl:+.2f}$",
+                )
+        return False, ""
 
     def _api(self, method: str, payload: dict) -> dict:
         if not self.token:
@@ -99,8 +131,8 @@ class ProMenuDesk:
             "keyboard": [
                 [{"text": "🎯 Best Pair Scan"}, {"text": "📊 Pro Status"}],
                 [{"text": "⏱ Timeframe"}, {"text": "🤖 Auto Mode"}],
-                [{"text": "📈 Recent Trades"}, {"text": "📄 Sheet Sync"}],
-                [{"text": "🌐 Platforms"}],
+                [{"text": "🎯 TP / SL"}, {"text": "📈 Recent Trades"}],
+                [{"text": "📄 Sheet Sync"}, {"text": "🌐 Platforms"}],
             ],
             "resize_keyboard": True,
             "is_persistent": True,
@@ -113,12 +145,33 @@ class ProMenuDesk:
             row.append({"text": f"{mark}{tf}", "callback_data": f"set_tf:{tf}"})
         return {"inline_keyboard": [row]}
 
+    def tpsl_inline_keyboard(self) -> dict:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "TP $500", "callback_data": "set_tp:500"},
+                    {"text": "TP $1000", "callback_data": "set_tp:1000"},
+                    {"text": "✏️ Custom TP", "callback_data": "ask_tp"},
+                ],
+                [
+                    {"text": "SL $100", "callback_data": "set_sl:100"},
+                    {"text": "SL $200", "callback_data": "set_sl:200"},
+                    {"text": "✏️ Custom SL", "callback_data": "ask_sl"},
+                ],
+                [
+                    {"text": "🔄 Reset Session PnL", "callback_data": "reset_session_pnl"},
+                    {"text": "❌ TP/SL OFF", "callback_data": "tpsl_off"},
+                ],
+            ]
+        }
+
     def send_with_menu(
         self,
         chat_id: str,
         text: str,
         with_detail_btn: bool = False,
         tf_picker: bool = False,
+        tpsl_picker: bool = False,
     ):
         target = str(chat_id or self.default_chat_id).strip()
         if not target:
@@ -130,6 +183,8 @@ class ProMenuDesk:
         }
         if tf_picker:
             payload["reply_markup"] = self.timeframe_inline_keyboard()
+        elif tpsl_picker:
+            payload["reply_markup"] = self.tpsl_inline_keyboard()
         elif with_detail_btn:
             payload["reply_markup"] = {
                 "inline_keyboard": [
@@ -190,11 +245,19 @@ class ProMenuDesk:
 
             base_score = int(item.get("score", 0))
             ma_score = int(ma.get("score", base_score))
-            # Blend multi-agent score with base quant score when available
             combined_score = int(round((ma_score * 0.75) + (base_score * 0.25))) if base_score > 0 else ma_score
 
             action = ma.get("action") if ma.get("action") in ("CALL", "PUT") else item.get("direction", "SKIP")
             reason_txt = ma.get("reason") or item.get("reason", "")
+
+            # Strict filter for 70%+ win-rate target: require both engines to agree & meet high score
+            engines_agree = (
+                base_score == 0
+                or item.get("direction") not in ("CALL", "PUT")
+                or item.get("direction") == action
+            )
+            if not engines_agree:
+                combined_score = min(combined_score, self.min_score - 5)
 
             enriched.append(
                 {
@@ -215,15 +278,22 @@ class ProMenuDesk:
         tf_meta = (
             self.adapter.get_timeframe_meta(self.timeframe)
             if hasattr(self.adapter, "get_timeframe_meta")
-            else {"expiry_sec": 60}
+            else {"expiry_sec": 180}
         )
-        return int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or 60)
+        default_exp = {"1M": 60, "3M": 180, "5M": 300, "15M": 900}.get(self.timeframe, 180)
+        return int(ai_dec.get("expiry_sec") or tf_meta.get("expiry_sec") or default_exp)
 
     def _execute_and_log(self, top: dict, ai_dec: dict, expiry_sec: int, trigger: str, chat_id: str):
         stake_used = self.guard.next_stake(self.bankroll)
         if stake_used <= 0:
             self.auto_mode = False
-            self.send_with_menu(chat_id, "💀 Equity $0.00 ho gaya hai! Simulation test stop.")
+            self.send_with_menu(chat_id, "💀 Equity $0.00 ho gaya hai! Trading stop.")
+            return
+
+        hit, hit_msg = self._check_tp_sl(next_stake=stake_used)
+        if hit:
+            self.auto_mode = False
+            self.send_with_menu(chat_id, f"{hit_msg}\n🤖 Auto Mode OFF kar diya gaya hai.")
             return
 
         chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction", "CALL")
@@ -274,6 +344,9 @@ class ProMenuDesk:
             },
         )
 
+        tp_txt = f"+${self.take_profit_usd:.0f}" if self.take_profit_usd is not None else "OFF"
+        sl_txt = f"-${self.stop_loss_usd:.0f}" if self.stop_loss_usd is not None else "OFF"
+
         self.last_detail_card = (
             f"🔍 FULL SIGNAL & PAIR DETAILS ({trigger.upper()})\n"
             f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
@@ -285,10 +358,10 @@ class ProMenuDesk:
             f"AI Reason: {ai_dec['reason']}\n"
             f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps})\n"
             f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Equity: ${self.bankroll:.2f}\n"
+            f"Session PnL: {self.session_pnl:+.2f}$ (TP: {tp_txt} | SL: {sl_txt})\n"
             f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W/{self.loss_count}L)\n"
             f"Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
-            f"Next Stake: ${self.guard.stake_usd:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
-            f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}"
+            f"Next Stake: ${self.guard.stake_usd:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})"
         )
 
         mg_note = f"MG Step {step_before} → Next ${self.guard.stake_usd:.2f}"
@@ -296,14 +369,21 @@ class ProMenuDesk:
             f"🤖 AUTO TRADE ({self.active_platform_key.upper()} | {self.timeframe})\n"
             f"Pair: {top['pair']} → {chosen_action} (Score {top['score']}/100 | Min {self.min_score})\n"
             f"Stake: ${stake_used:.2f} | {trade['result']} ({trade['pnl_usd']:+.2f}$)\n"
-            f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | DD: -${self.max_drawdown_usd:.2f}\n"
+            f"Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$ | WR: {self.win_rate_pct:.1f}%\n"
             f"{mg_note}"
         )
         self.send_with_menu(chat_id, msg, with_detail_btn=True)
 
+        # Post-trade TP / SL check
+        hit_after, hit_after_msg = self._check_tp_sl(next_stake=0.0)
+        if hit_after:
+            self.auto_mode = False
+            self.send_with_menu(chat_id, f"{hit_after_msg}\n🤖 Auto Mode OFF kar diya gaya hai.")
+            return
+
         if self.bankroll <= 0:
             self.auto_mode = False
-            self.send_with_menu(chat_id, "💀 Account equity $0.00 tak pahunch gayi (Wipeout test complete).")
+            self.send_with_menu(chat_id, "💀 Account equity $0.00 tak pahunch gayi.")
 
     def run_best_pair_scan(self, chat_id: str):
         can, reason = self.guard.can_trade(self.bankroll)
@@ -339,7 +419,7 @@ class ProMenuDesk:
             f"AI Reason: {ai_dec['reason']}\n"
             f"Win Rate: {self.win_rate_pct:.2f}% | Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
             f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
-            f"Equity: ${self.bankroll:.2f} | Daily PnL: {self.guard.daily_pnl:+.2f}$ | Auto: {'ON' if self.auto_mode else 'OFF'}"
+            f"Equity: ${self.bankroll:.2f} | Session PnL: {self.session_pnl:+.2f}$ | Auto: {'ON' if self.auto_mode else 'OFF'}"
         )
 
         msg = (
@@ -353,6 +433,18 @@ class ProMenuDesk:
     def run_continuous_tick(self, min_score: int | None = None):
         if not self.auto_mode or not self.default_chat_id:
             return
+
+        # Cooldown check after a loss
+        if self.last_loss_ts > 0 and (time.time() - self.last_loss_ts) < self.loss_cooldown_sec:
+            return
+
+        next_st = self.guard.next_stake(self.bankroll)
+        hit, hit_msg = self._check_tp_sl(next_stake=next_st)
+        if hit:
+            self.auto_mode = False
+            self.send_with_menu(self.default_chat_id, f"{hit_msg}\n🤖 Auto Mode OFF kar diya gaya hai.")
+            return
+
         can, reason = self.guard.can_trade(self.bankroll)
         if not can:
             self.auto_mode = False
@@ -366,6 +458,10 @@ class ProMenuDesk:
             return
 
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
+        # Require AI confidence >= 75% for 70%+ win-rate goal
+        if int(ai_dec.get("confidence", 0)) < 75:
+            return
+
         chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction")
         if chosen_action not in ("CALL", "PUT"):
             return
@@ -374,17 +470,73 @@ class ProMenuDesk:
         expiry_sec = self._get_expiry_sec(ai_dec)
         self._execute_and_log(top, ai_dec, expiry_sec, trigger="auto_loop", chat_id=self.default_chat_id)
 
+    def _format_tpsl_status(self) -> str:
+        tp_s = f"+${self.take_profit_usd:.2f}" if self.take_profit_usd is not None else "OFF"
+        sl_s = f"-${self.stop_loss_usd:.2f}" if self.stop_loss_usd is not None else "OFF"
+        return (
+            f"🎯 TP / SL SETTINGS\n"
+            f"• Take Profit (TP): {tp_s}\n"
+            f"• Stop Loss (SL): {sl_s}\n"
+            f"• Current Session PnL: {self.session_pnl:+.2f}$ (Base Equity: ${self.session_start_bankroll:.2f})\n\n"
+            f"Preset button dabao ya chat mein likho: `TP 750` / `SL 150`"
+        )
+
     def handle_text(self, text: str, chat_id: str):
         t = (text or "").strip()
-        low = t.lower().split("@")[0]
+        low = t.lower().split("@")[0].strip()
+
+        # Handle custom TP / SL numeric input
+        if self.awaiting_input in ("custom_tp", "custom_sl"):
+            cleaned = low.replace("$", "").replace("+", "").replace("-", "").strip()
+            try:
+                val = round(float(cleaned), 2)
+                if val <= 0:
+                    raise ValueError
+                if self.awaiting_input == "custom_tp":
+                    self.take_profit_usd = val
+                    self.awaiting_input = None
+                    self.send_with_menu(chat_id, f"✅ Take Profit set to **+${val:.2f}** (Session PnL: {self.session_pnl:+.2f}$).")
+                else:
+                    self.stop_loss_usd = val
+                    self.guard.max_daily_loss_usd = val
+                    self.awaiting_input = None
+                    self.send_with_menu(chat_id, f"✅ Stop Loss set to **-${val:.2f}** (Session PnL: {self.session_pnl:+.2f}$).")
+                return
+            except ValueError:
+                self.awaiting_input = None
+                self.send_with_menu(chat_id, "⚠️ Invalid number. Dobara `🎯 TP / SL` se try karein (e.g., 500).")
+                return
+
+        # Quick text commands: "tp 600" or "sl 120"
+        if low.startswith("tp "):
+            try:
+                val = round(float(low.split()[1].replace("$", "")), 2)
+                if val > 0:
+                    self.take_profit_usd = val
+                    self.send_with_menu(chat_id, f"✅ Take Profit updated to **+${val:.2f}**.")
+                    return
+            except Exception:
+                pass
+        elif low.startswith("sl "):
+            try:
+                val = round(float(low.split()[1].replace("$", "")), 2)
+                if val > 0:
+                    self.stop_loss_usd = val
+                    self.guard.max_daily_loss_usd = val
+                    self.send_with_menu(chat_id, f"✅ Stop Loss updated to **-${val:.2f}**.")
+                    return
+            except Exception:
+                pass
 
         if low in ("/start", "/menu", "menu"):
+            tp_s = f"+${self.take_profit_usd:.0f}" if self.take_profit_usd is not None else "OFF"
+            sl_s = f"-${self.stop_loss_usd:.0f}" if self.stop_loss_usd is not None else "OFF"
             self.send_with_menu(
                 chat_id,
                 f"🚀 Quotex AI Pro Desk Ready!\n"
-                f"Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}\n"
+                f"Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$ | WR: {self.win_rate_pct:.1f}%\n"
                 f"Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f} | MG: {self.guard.martingale_step}/{self.guard.max_martingale_steps}\n"
-                f"Min Score: {self.min_score} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
+                f"TP: {tp_s} | SL: {sl_s} | Min Score: {self.min_score} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
             )
         elif t == "🎯 Best Pair Scan" or low == "/scan":
             self.run_best_pair_scan(chat_id)
@@ -394,34 +546,42 @@ class ProMenuDesk:
                 f"⏱ Timeframe Chunein (Active: {self.timeframe})\nOptions: 1M, 3M, 5M, 15M",
                 tf_picker=True,
             )
+        elif t == "🎯 TP / SL" or low in ("/tpsl", "/tp", "/sl"):
+            self.send_with_menu(chat_id, self._format_tpsl_status(), tpsl_picker=True)
         elif t == "📊 Pro Status" or low == "/status":
             can, reason = self.guard.can_trade(self.bankroll)
+            tp_s = f"+${self.take_profit_usd:.2f}" if self.take_profit_usd is not None else "OFF"
+            sl_s = f"-${self.stop_loss_usd:.2f}" if self.stop_loss_usd is not None else "OFF"
             self.send_with_menu(
                 chat_id,
                 f"📊 PRO STATUS\n"
                 f"Platform: {self.active_platform_key.upper()} | Timeframe: {self.timeframe}\n"
                 f"Min Score Threshold: {self.min_score}/100 (All Trades)\n"
                 f"Equity: ${self.bankroll:.2f} (Peak: ${self.peak_bankroll:.2f})\n"
+                f"Session PnL: {self.session_pnl:+.2f}$ | TP: {tp_s} | SL: {sl_s}\n"
                 f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W / {self.loss_count}L | {self.total_trades} Total)\n"
                 f"Max Drawdown: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
                 f"Base Stake: ${self.guard.base_stake_usd:.2f} | Next Stake: ${self.guard.next_stake(self.bankroll):.2f}\n"
                 f"Martingale Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier}x)\n"
-                f"Daily PnL: {self.guard.daily_pnl:+.2f}$ | Loss Streak: {self.guard.consecutive_losses}\n"
-                f"3-Loss Auto-Pause: OFF (Test Mode) | Status: {'ACTIVE (' + reason + ')' if not can else 'RUNNING'}",
+                f"Status: {'PAUSED (' + reason + ')' if not can else ('RUNNING' if self.auto_mode else 'STANDBY')}",
             )
         elif t == "🤖 Auto Mode" or low == "/auto":
             self.auto_mode = not self.auto_mode
-            if self.auto_mode and self.guard.halted and self.bankroll > 0:
-                self.guard.reset_halt(self.bankroll)
+            if self.auto_mode:
+                if self.guard.halted and self.bankroll > 0:
+                    self.guard.reset_halt(self.bankroll)
+                hit, _ = self._check_tp_sl(next_stake=self.guard.next_stake(self.bankroll))
+                if hit:
+                    self.session_start_bankroll = self.bankroll
             self.send_with_menu(
                 chat_id,
-                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (Min Score: {self.min_score} | Equity: ${self.bankroll:.2f} | WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}).",
+                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (TF: {self.timeframe} | Min Score: {self.min_score} | Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$).",
             )
         elif t == "📈 Recent Trades" or low == "/trades":
             if not self.recent_trades:
                 self.send_with_menu(chat_id, "Abhi koi recent trade log nahi hai.")
                 return
-            lines = [f"📈 RECENT TRADES (WR: {self.win_rate_pct:.1f}% | Max DD: -${self.max_drawdown_usd:.2f}):"]
+            lines = [f"📈 RECENT TRADES (WR: {self.win_rate_pct:.1f}% | Session: {self.session_pnl:+.2f}$):"]
             for tr in self.recent_trades[-6:]:
                 tf_tag = tr.get("timeframe", self.timeframe)
                 mg_s = tr.get("martingale_step_used", 0)
@@ -497,6 +657,40 @@ class ProMenuDesk:
                                     cid,
                                     f"⏱ Timeframe updated to **{self.timeframe}**.",
                                 )
+                    elif data_cb.startswith("set_tp:"):
+                        val = float(data_cb.split(":", 1)[1])
+                        self.take_profit_usd = val
+                        self.answer_callback(cb_id, f"TP set to +${val:.0f}")
+                        if cid:
+                            self.send_with_menu(cid, f"🎯 Take Profit set to **+${val:.2f}**.")
+                    elif data_cb.startswith("set_sl:"):
+                        val = float(data_cb.split(":", 1)[1])
+                        self.stop_loss_usd = val
+                        self.guard.max_daily_loss_usd = val
+                        self.answer_callback(cb_id, f"SL set to -${val:.0f}")
+                        if cid:
+                            self.send_with_menu(cid, f"🛑 Stop Loss set to **-${val:.2f}**.")
+                    elif data_cb == "ask_tp":
+                        self.awaiting_input = "custom_tp"
+                        self.answer_callback(cb_id, "Enter custom TP")
+                        if cid:
+                            self.send_with_menu(cid, "✏️ Custom **Take Profit ($)** likh kar bhejein (e.g. `750`):")
+                    elif data_cb == "ask_sl":
+                        self.awaiting_input = "custom_sl"
+                        self.answer_callback(cb_id, "Enter custom SL")
+                        if cid:
+                            self.send_with_menu(cid, "✏️ Custom **Stop Loss ($)** likh kar bhejein (e.g. `120`):")
+                    elif data_cb == "reset_session_pnl":
+                        self.session_start_bankroll = self.bankroll
+                        self.answer_callback(cb_id, "Session PnL Reset")
+                        if cid:
+                            self.send_with_menu(cid, f"🔄 Session PnL reset! Naya base equity: **${self.bankroll:.2f}**.")
+                    elif data_cb == "tpsl_off":
+                        self.take_profit_usd = None
+                        self.stop_loss_usd = None
+                        self.answer_callback(cb_id, "TP/SL OFF")
+                        if cid:
+                            self.send_with_menu(cid, "❌ TP aur SL dono **OFF** kar diye gaye hain.")
         except Exception as e:
             print(f"TG_POLL err: {e}", flush=True)
             time.sleep(2)
