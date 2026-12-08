@@ -14,6 +14,8 @@ from platforms.quotex_adapter import QuotexAdapter
 class ProMenuDesk:
     VALID_TIMEFRAMES = ("1M", "3M", "5M", "15M")
     SCORE_PRESETS = (80, 82, 83, 86, 90)
+    MG_STEP_PRESETS = (2, 3, 4)
+    MG_MULT_PRESETS = (1.5, 2.0, 2.2)
     DEFAULT_MIN_SCORE = 86
 
     def __init__(self, min_score: int | None = None):
@@ -47,7 +49,9 @@ class ProMenuDesk:
         # TP / SL Controls (None = OFF)
         self.take_profit_usd: float | None = 500.0
         self.stop_loss_usd: float | None = 150.0
-        self.awaiting_input: str | None = None  # "custom_tp" | "custom_sl" | "custom_score" | None
+        self.awaiting_input: str | None = (
+            None  # "custom_tp" | "custom_sl" | "custom_score" | "custom_mg_steps" | "custom_mg_mult" | None
+        )
 
         # Cooldown after loss to avoid revenge/chop clustering
         self.loss_cooldown_sec = 90
@@ -78,6 +82,33 @@ class ProMenuDesk:
     @property
     def session_pnl(self) -> float:
         return round(self.bankroll - self.session_start_bankroll, 2)
+
+    def _sync_guard_stake(self):
+        step = int(getattr(self.guard, "martingale_step", 0) or 0)
+        max_steps = int(getattr(self.guard, "max_martingale_steps", 3) or 3)
+        mult = float(getattr(self.guard, "martingale_multiplier", 2.0) or 2.0)
+        base = float(getattr(self.guard, "base_stake_usd", 2.0) or 2.0)
+
+        if step > max_steps:
+            self.guard.martingale_step = 0
+            step = 0
+
+        if step <= 0:
+            self.guard.stake_usd = round(base, 2)
+        else:
+            self.guard.stake_usd = round(base * (mult ** step), 2)
+
+    def _set_mg_steps(self, steps: int) -> int:
+        clamped = max(0, min(10, int(steps)))
+        self.guard.max_martingale_steps = clamped
+        self._sync_guard_stake()
+        return clamped
+
+    def _set_mg_mult(self, mult: float) -> float:
+        clamped = round(max(1.0, min(5.0, float(mult))), 2)
+        self.guard.martingale_multiplier = clamped
+        self._sync_guard_stake()
+        return clamped
 
     def _update_equity_stats(self, result: str, pnl_usd: float):
         self.total_trades += 1
@@ -132,9 +163,9 @@ class ProMenuDesk:
             "keyboard": [
                 [{"text": "🎯 Best Pair Scan"}, {"text": "📊 Pro Status"}],
                 [{"text": "⏱ Timeframe"}, {"text": "🎚 Min Score"}],
-                [{"text": "🤖 Auto Mode"}, {"text": "🎯 TP / SL"}],
-                [{"text": "📈 Recent Trades"}, {"text": "📄 Sheet Sync"}],
-                [{"text": "🌐 Platforms"}],
+                [{"text": "⚙️ MG Setup"}, {"text": "🎯 TP / SL"}],
+                [{"text": "🤖 Auto Mode"}, {"text": "📈 Recent Trades"}],
+                [{"text": "📄 Sheet Sync"}, {"text": "🌐 Platforms"}],
             ],
             "resize_keyboard": True,
             "is_persistent": True,
@@ -156,6 +187,31 @@ class ProMenuDesk:
             "inline_keyboard": [
                 preset_row,
                 [{"text": "✏️ Custom Score (40-98)", "callback_data": "ask_score"}],
+            ]
+        }
+
+    def mg_inline_keyboard(self) -> dict:
+        cur_steps = int(getattr(self.guard, "max_martingale_steps", 3) or 3)
+        cur_mult = float(getattr(self.guard, "martingale_multiplier", 2.0) or 2.0)
+
+        step_row = []
+        for st in self.MG_STEP_PRESETS:
+            mark = "✅ " if st == cur_steps else ""
+            step_row.append({"text": f"{mark}MG {st}", "callback_data": f"set_mg_steps:{st}"})
+
+        mult_row = []
+        for ml in self.MG_MULT_PRESETS:
+            mark = "✅ " if abs(ml - cur_mult) < 1e-6 else ""
+            mult_row.append({"text": f"{mark}{ml:g}x", "callback_data": f"set_mg_mult:{ml:g}"})
+
+        return {
+            "inline_keyboard": [
+                step_row,
+                mult_row,
+                [
+                    {"text": "✏️ Custom Steps", "callback_data": "ask_mg_steps"},
+                    {"text": "✏️ Custom Mult", "callback_data": "ask_mg_mult"},
+                ],
             ]
         }
 
@@ -186,6 +242,7 @@ class ProMenuDesk:
         with_detail_btn: bool = False,
         tf_picker: bool = False,
         score_picker: bool = False,
+        mg_picker: bool = False,
         tpsl_picker: bool = False,
     ):
         target = str(chat_id or self.default_chat_id).strip()
@@ -200,6 +257,8 @@ class ProMenuDesk:
             payload["reply_markup"] = self.timeframe_inline_keyboard()
         elif score_picker:
             payload["reply_markup"] = self.score_inline_keyboard()
+        elif mg_picker:
+            payload["reply_markup"] = self.mg_inline_keyboard()
         elif tpsl_picker:
             payload["reply_markup"] = self.tpsl_inline_keyboard()
         elif with_detail_btn:
@@ -372,7 +431,7 @@ class ProMenuDesk:
             f"Indicator Note: {top.get('reason')}\n"
             f"AI Decision: {chosen_action} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
-            f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps})\n"
+            f"Trade Stake: ${stake_used:.2f} (MG Step {step_before}/{self.guard.max_martingale_steps} | {self.guard.martingale_multiplier:g}x)\n"
             f"Result: {trade['result']} ({trade['pnl_usd']:+.2f}$) | Equity: ${self.bankroll:.2f}\n"
             f"Session PnL: {self.session_pnl:+.2f}$ (TP: {tp_txt} | SL: {sl_txt})\n"
             f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W/{self.loss_count}L)\n"
@@ -433,7 +492,7 @@ class ProMenuDesk:
             f"AI Setup: {chosen_action} (Conf: {ai_dec['confidence']}%, Exp: {expiry_sec}s)\n"
             f"AI Reason: {ai_dec['reason']}\n"
             f"Win Rate: {self.win_rate_pct:.2f}% | Max DD: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
-            f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps})\n"
+            f"Next Stake: ${next_st:.2f} (MG Step {self.guard.martingale_step}/{self.guard.max_martingale_steps} | {self.guard.martingale_multiplier:g}x)\n"
             f"Equity: ${self.bankroll:.2f} | Session PnL: {self.session_pnl:+.2f}$ | Auto: {'ON' if self.auto_mode else 'OFF'}"
         )
 
@@ -502,15 +561,28 @@ class ProMenuDesk:
             f"Button chunein ya chat mein likho: `score 83`"
         )
 
+    def _format_mg_status(self) -> str:
+        cur_steps = int(getattr(self.guard, "max_martingale_steps", 3) or 3)
+        cur_mult = float(getattr(self.guard, "martingale_multiplier", 2.0) or 2.0)
+        cur_step = int(getattr(self.guard, "martingale_step", 0) or 0)
+        next_st = self.guard.next_stake(self.bankroll)
+        return (
+            f"⚙️ MARTINGALE SETUP\n"
+            f"• Max MG Steps: **{cur_steps}** (Current Step: {cur_step}/{cur_steps})\n"
+            f"• Multiplier: **{cur_mult:g}x**\n"
+            f"• Base Stake: **${self.guard.base_stake_usd:.2f}** | Next Stake: **${next_st:.2f}**\n\n"
+            f"Button dabao ya likho: `mg 3` / `mult 2.0`"
+        )
+
     def handle_text(self, text: str, chat_id: str):
         t = (text or "").strip()
         low = t.lower().split("@")[0].strip()
 
-        # Handle custom TP / SL / Score numeric input
-        if self.awaiting_input in ("custom_tp", "custom_sl", "custom_score"):
+        # Handle custom TP / SL / Score / MG inputs
+        if self.awaiting_input in ("custom_tp", "custom_sl", "custom_score", "custom_mg_steps", "custom_mg_mult"):
             mode = self.awaiting_input
             self.awaiting_input = None
-            cleaned = low.replace("$", "").replace("+", "").replace("-", "").replace("%", "").strip()
+            cleaned = low.replace("$", "").replace("+", "").replace("-", "").replace("%", "").replace("x", "").strip()
             try:
                 if mode == "custom_score":
                     sc_val = int(float(cleaned))
@@ -519,6 +591,27 @@ class ProMenuDesk:
                     self.min_score = sc_val
                     self.send_with_menu(chat_id, f"✅ Min Score set to **{self.min_score}/100**.")
                     return
+                if mode == "custom_mg_steps":
+                    st_val = int(float(cleaned))
+                    if not (0 <= st_val <= 10):
+                        raise ValueError
+                    applied_st = self._set_mg_steps(st_val)
+                    self.send_with_menu(
+                        chat_id,
+                        f"✅ Max MG Steps set to **{applied_st}** (Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                    )
+                    return
+                if mode == "custom_mg_mult":
+                    ml_val = float(cleaned)
+                    if not (1.0 <= ml_val <= 5.0):
+                        raise ValueError
+                    applied_ml = self._set_mg_mult(ml_val)
+                    self.send_with_menu(
+                        chat_id,
+                        f"✅ Multiplier set to **{applied_ml:g}x** (Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                    )
+                    return
+
                 val = round(float(cleaned), 2)
                 if val <= 0:
                     raise ValueError
@@ -534,7 +627,7 @@ class ProMenuDesk:
                 self.send_with_menu(chat_id, "⚠️ Invalid value. Dobara button se try karein.")
                 return
 
-        # Quick text commands: "tp 600", "sl 120", "score 83"
+        # Quick text commands: "tp 600", "sl 120", "score 83", "mg 3", "mult 2.0"
         if low.startswith("tp "):
             try:
                 val = round(float(low.split()[1].replace("$", "")), 2)
@@ -563,6 +656,30 @@ class ProMenuDesk:
                     return
             except Exception:
                 pass
+        elif low.startswith(("mg ", "steps ")):
+            try:
+                st_val = int(float(low.split()[1]))
+                if 0 <= st_val <= 10:
+                    applied_st = self._set_mg_steps(st_val)
+                    self.send_with_menu(
+                        chat_id,
+                        f"✅ Max MG Steps updated to **{applied_st}** (Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                    )
+                    return
+            except Exception:
+                pass
+        elif low.startswith(("mult ", "x ")):
+            try:
+                ml_val = float(low.split()[1].replace("x", ""))
+                if 1.0 <= ml_val <= 5.0:
+                    applied_ml = self._set_mg_mult(ml_val)
+                    self.send_with_menu(
+                        chat_id,
+                        f"✅ Multiplier updated to **{applied_ml:g}x** (Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                    )
+                    return
+            except Exception:
+                pass
 
         if low in ("/start", "/menu", "menu"):
             tp_s = f"+${self.take_profit_usd:.0f}" if self.take_profit_usd is not None else "OFF"
@@ -571,7 +688,7 @@ class ProMenuDesk:
                 chat_id,
                 f"🚀 Quotex AI Pro Desk Ready!\n"
                 f"Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$ | WR: {self.win_rate_pct:.1f}%\n"
-                f"Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f} | MG: {self.guard.martingale_step}/{self.guard.max_martingale_steps}\n"
+                f"Base: ${self.guard.base_stake_usd:.2f} | Next: ${self.guard.next_stake(self.bankroll):.2f} | MG: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier:g}x)\n"
                 f"TP: {tp_s} | SL: {sl_s} | Min Score: {self.min_score} | TF: {self.timeframe} | Auto: {'ON' if self.auto_mode else 'OFF'}",
             )
         elif t == "🎯 Best Pair Scan" or low == "/scan":
@@ -584,6 +701,8 @@ class ProMenuDesk:
             )
         elif t == "🎚 Min Score" or low in ("/score", "/minscore"):
             self.send_with_menu(chat_id, self._format_score_status(), score_picker=True)
+        elif t == "⚙️ MG Setup" or low in ("/mg", "/mult"):
+            self.send_with_menu(chat_id, self._format_mg_status(), mg_picker=True)
         elif t == "🎯 TP / SL" or low in ("/tpsl", "/tp", "/sl"):
             self.send_with_menu(chat_id, self._format_tpsl_status(), tpsl_picker=True)
         elif t == "📊 Pro Status" or low == "/status":
@@ -600,7 +719,7 @@ class ProMenuDesk:
                 f"Win Rate: {self.win_rate_pct:.2f}% ({self.win_count}W / {self.loss_count}L | {self.total_trades} Total)\n"
                 f"Max Drawdown: -${self.max_drawdown_usd:.2f} ({self.max_drawdown_pct:.2f}%)\n"
                 f"Base Stake: ${self.guard.base_stake_usd:.2f} | Next Stake: ${self.guard.next_stake(self.bankroll):.2f}\n"
-                f"Martingale Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier}x)\n"
+                f"Martingale Step: {self.guard.martingale_step}/{self.guard.max_martingale_steps} ({self.guard.martingale_multiplier:g}x)\n"
                 f"Status: {'PAUSED (' + reason + ')' if not can else ('RUNNING' if self.auto_mode else 'STANDBY')}",
             )
         elif t == "🤖 Auto Mode" or low == "/auto":
@@ -613,7 +732,7 @@ class ProMenuDesk:
                     self.session_start_bankroll = self.bankroll
             self.send_with_menu(
                 chat_id,
-                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (TF: {self.timeframe} | Min Score: {self.min_score} | Equity: ${self.bankroll:.2f} | Session: {self.session_pnl:+.2f}$).",
+                f"🤖 Auto Mode ab {'ON' if self.auto_mode else 'OFF'} hai (TF: {self.timeframe} | Min Score: {self.min_score} | MG: {self.guard.max_martingale_steps} @ {self.guard.martingale_multiplier:g}x | Equity: ${self.bankroll:.2f}).",
             )
         elif t == "📈 Recent Trades" or low == "/trades":
             if not self.recent_trades:
@@ -706,6 +825,34 @@ class ProMenuDesk:
                         self.answer_callback(cb_id, "Enter custom score")
                         if cid:
                             self.send_with_menu(cid, "✏️ Custom **Min Score (40-98)** likh kar bhejein (e.g. `82`):")
+                    elif data_cb.startswith("set_mg_steps:"):
+                        st_val = int(data_cb.split(":", 1)[1])
+                        applied_st = self._set_mg_steps(st_val)
+                        self.answer_callback(cb_id, f"Max MG set to {applied_st}")
+                        if cid:
+                            self.send_with_menu(
+                                cid,
+                                f"⚙️ Max MG Steps set to **{applied_st}** (Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                            )
+                    elif data_cb.startswith("set_mg_mult:"):
+                        ml_val = float(data_cb.split(":", 1)[1])
+                        applied_ml = self._set_mg_mult(ml_val)
+                        self.answer_callback(cb_id, f"Multiplier set to {applied_ml:g}x")
+                        if cid:
+                            self.send_with_menu(
+                                cid,
+                                f"⚙️ Multiplier set to **{applied_ml:g}x** (Next Stake: ${self.guard.next_stake(self.bankroll):.2f}).",
+                            )
+                    elif data_cb == "ask_mg_steps":
+                        self.awaiting_input = "custom_mg_steps"
+                        self.answer_callback(cb_id, "Enter custom MG steps")
+                        if cid:
+                            self.send_with_menu(cid, "✏️ Custom **Max MG Steps (0-10)** likh kar bhejein (e.g. `3`):")
+                    elif data_cb == "ask_mg_mult":
+                        self.awaiting_input = "custom_mg_mult"
+                        self.answer_callback(cb_id, "Enter custom multiplier")
+                        if cid:
+                            self.send_with_menu(cid, "✏️ Custom **Multiplier (1.0-5.0)** likh kar bhejein (e.g. `1.8` ya `2.0`):")
                     elif data_cb.startswith("set_tp:"):
                         val = float(data_cb.split(":", 1)[1])
                         self.take_profit_usd = val
