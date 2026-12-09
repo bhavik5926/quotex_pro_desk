@@ -95,7 +95,6 @@ class ProMenuDesk:
             return False
         if norm in self.allowed_pair_keys:
             return True
-        # Allow BTC/USD variant if BTCUSD is in list
         if "BTCUSD" in self.allowed_pair_keys and norm.startswith("BTCUSD"):
             return True
         return False
@@ -364,6 +363,100 @@ class ProMenuDesk:
         if cb_id:
             self._api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:180]})
 
+    @staticmethod
+    def _calc_ema(values: list[float], period: int) -> float:
+        if not values:
+            return 0.0
+        k = 2.0 / (period + 1)
+        ema = values[0]
+        for val in values[1:]:
+            ema = (val * k) + (ema * (1.0 - k))
+        return ema
+
+    @staticmethod
+    def _calc_rsi(closes: list[float], period: int = 14) -> float:
+        if len(closes) < period + 1:
+            return 50.0
+        gains, losses = [], []
+        for i in range(-period, 0):
+            diff = closes[i] - closes[i - 1]
+            gains.append(max(diff, 0.0))
+            losses.append(max(-diff, 0.0))
+        avg_gain = sum(gains) / period
+        avg_loss = sum(losses) / period
+        if avg_loss == 0:
+            return 100.0 if avg_gain > 0 else 50.0
+        rs = avg_gain / avg_loss
+        return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+    def _evaluate_call_put_filter(self, candles: list[dict]) -> dict:
+        """
+        Symmetric CALL + PUT direction filter:
+        Uses EMA(9) vs EMA(21), RSI(14), candle body momentum, and chop guard.
+        Returns direction ('CALL', 'PUT', or 'SKIP'), score adjustment, and note.
+        """
+        if not candles or len(candles) < 10:
+            return {"direction": "SKIP", "score": 0, "note": "Insufficient candles"}
+
+        closes = [float(c.get("close", c.get("c", 0.0))) for c in candles if c.get("close", c.get("c")) is not None]
+        opens = [float(c.get("open", c.get("o", 0.0))) for c in candles if c.get("open", c.get("o")) is not None]
+        highs = [float(c.get("high", c.get("h", 0.0))) for c in candles if c.get("high", c.get("h")) is not None]
+        lows = [float(c.get("low", c.get("l", 0.0))) for c in candles if c.get("low", c.get("l")) is not None]
+
+        if len(closes) < 10 or len(opens) < 2:
+            return {"direction": "SKIP", "score": 0, "note": "Invalid OHLC"}
+
+        ema_fast = self._calc_ema(closes[-25:], 9)
+        ema_slow = self._calc_ema(closes[-30:], 21)
+        rsi = self._calc_rsi(closes, 14)
+
+        last_close = closes[-1]
+        last_open = opens[-1]
+        prev_close = closes[-2]
+        prev_open = opens[-2]
+
+        # Chop / flat range filter
+        recent_ranges = [abs(h - l) for h, l in zip(highs[-10:], lows[-10:])] if len(highs) >= 10 and len(lows) >= 10 else []
+        avg_range = (sum(recent_ranges) / len(recent_ranges)) if recent_ranges else 0.0
+        ema_spread = abs(ema_fast - ema_slow)
+        if avg_range > 0 and ema_spread < (avg_range * 0.06) and 47.0 <= rsi <= 53.0:
+            return {"direction": "SKIP", "score": 45, "note": f"Choppy/Flat (RSI {rsi})"}
+
+        bull_candle = last_close > last_open
+        bear_candle = last_close < last_open
+        bull_momentum = last_close > prev_close and (bull_candle or prev_close > prev_open)
+        bear_momentum = last_close < prev_close and (bear_candle or prev_close < prev_open)
+
+        # CALL Setup (Uptrend + Bullish Momentum + Healthy RSI)
+        if ema_fast > ema_slow and last_close >= ema_slow and bull_momentum and 46.0 <= rsi <= 72.0:
+            sc = 68
+            if last_close > ema_fast:
+                sc += 8
+            if bull_candle:
+                sc += 7
+            if 52.0 <= rsi <= 66.0:
+                sc += 7
+            return {"direction": "CALL", "score": min(96, sc), "note": f"CALL Trend+Mom (EMA9>21, RSI {rsi})"}
+
+        # PUT Setup (Downtrend + Bearish Momentum + Healthy RSI)
+        if ema_fast < ema_slow and last_close <= ema_slow and bear_momentum and 28.0 <= rsi <= 54.0:
+            sc = 68
+            if last_close < ema_fast:
+                sc += 8
+            if bear_candle:
+                sc += 7
+            if 34.0 <= rsi <= 48.0:
+                sc += 7
+            return {"direction": "PUT", "score": min(96, sc), "note": f"PUT Trend+Mom (EMA9<21, RSI {rsi})"}
+
+        # Counter-trend exhaustion reversal (strict RSI extremes + confirmation candle)
+        if rsi <= 27.0 and bull_candle and last_close > prev_close:
+            return {"direction": "CALL", "score": 76, "note": f"CALL Oversold Bounce (RSI {rsi})"}
+        if rsi >= 73.0 and bear_candle and last_close < prev_close:
+            return {"direction": "PUT", "score": 76, "note": f"PUT Overbought Reject (RSI {rsi})"}
+
+        return {"direction": "SKIP", "score": 50, "note": f"No clear CALL/PUT alignment (RSI {rsi})"}
+
     def _extract_candles(self, pair_name: str, raw_info: Any) -> list[dict]:
         if isinstance(raw_info, dict):
             for key in ("candles", "ohlc", "history"):
@@ -406,7 +499,7 @@ class ProMenuDesk:
         ]
         if not filtered_ranked:
             filtered_ranked = [
-                {"pair": p, "score": 0, "direction": "CALL", "reason": ""}
+                {"pair": p, "score": 0, "direction": "SKIP", "reason": ""}
                 for p in self.SELECTED_PAIRS
             ]
 
@@ -423,10 +516,34 @@ class ProMenuDesk:
                 candles=candles,
                 mg_step=self.guard.martingale_step,
             )
+            cp_filter = self._evaluate_call_put_filter(candles)
 
             base_score = int(item.get("score", 0))
             ma_score = int(ma.get("score", base_score))
-            score = ma_score if ma_score > 0 else base_score
+            raw_score = ma_score if ma_score > 0 else base_score
+
+            ma_dir = ma.get("action") if ma.get("action") in ("CALL", "PUT") else None
+            base_dir = item.get("direction") if item.get("direction") in ("CALL", "PUT") else None
+            flt_dir = cp_filter.get("direction") if cp_filter.get("direction") in ("CALL", "PUT") else None
+
+            # Combine Multi-Agent + Symmetric CALL/PUT Candle Filter (no CALL-only bias)
+            if flt_dir and ma_dir and flt_dir == ma_dir:
+                action = flt_dir
+                score = max(raw_score, int(cp_filter.get("score", raw_score))) + 4
+            elif flt_dir and not ma_dir:
+                action = flt_dir
+                score = int(round((raw_score + int(cp_filter.get("score", raw_score))) / 2.0))
+            elif ma_dir and not flt_dir:
+                # Filter says SKIP/choppy -> penalize so weak one-sided entries get filtered out
+                action = ma_dir
+                score = raw_score - 12
+            elif flt_dir and ma_dir and flt_dir != ma_dir:
+                # Conflict between agents and price-action filter -> SKIP
+                action = "SKIP"
+                score = min(raw_score, 55)
+            else:
+                action = base_dir if (base_dir and flt_dir == base_dir) else "SKIP"
+                score = min(raw_score, 55)
 
             # Minor boost for best-performing pairs among the 5-6 selected pairs
             p_trades, _, p_wr, p_pnl = self._get_pair_wr(pair_name)
@@ -439,9 +556,8 @@ class ProMenuDesk:
                     score -= 3
                     perf_note = f" [LOW {p_wr:.0f}%WR]"
 
-            score = max(0, min(98, score))
-            action = ma.get("action") if ma.get("action") in ("CALL", "PUT") else item.get("direction", "SKIP")
-            reason_txt = f"{ma.get('reason') or item.get('reason', '')}{perf_note}".strip()
+            score = max(0, min(98, score)) if action in ("CALL", "PUT") else min(55, max(0, score))
+            reason_txt = f"{ma.get('reason') or item.get('reason', '')} | {cp_filter.get('note', '')}{perf_note}".strip(" |")
 
             enriched.append(
                 {
@@ -451,6 +567,7 @@ class ProMenuDesk:
                     "pair_wr": p_wr,
                     "pair_pnl": p_pnl,
                     "direction": action,
+                    "filter_direction": flt_dir or "SKIP",
                     "reason": reason_txt,
                     "agents": ma.get("agents", {}),
                 }
@@ -458,6 +575,7 @@ class ProMenuDesk:
 
         enriched.sort(
             key=lambda x: (
+                1 if x.get("direction") in ("CALL", "PUT") else 0,
                 int(x.get("score", 0)),
                 float(x.get("pair_wr", 0.0)) if self.best_pair_focus else 0.0,
                 float(x.get("pair_pnl", 0.0)) if self.best_pair_focus else 0.0,
@@ -488,7 +606,11 @@ class ProMenuDesk:
             self.send_with_menu(chat_id, f"{hit_msg}\n🤖 Auto Mode OFF kar diya gaya hai.")
             return
 
-        chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction", "CALL")
+        ai_dir = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else None
+        top_dir = top.get("direction") if top.get("direction") in ("CALL", "PUT") else None
+        chosen_action = ai_dir or top_dir
+        if chosen_action not in ("CALL", "PUT"):
+            return
 
         try:
             trade = self.adapter.execute_order(
@@ -591,7 +713,7 @@ class ProMenuDesk:
         chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction", "SKIP")
         expiry_sec = self._get_expiry_sec(ai_dec)
         next_st = self.guard.next_stake(self.bankroll)
-        qualifies = int(top.get("score", 0)) >= self.min_score
+        qualifies = int(top.get("score", 0)) >= self.min_score and chosen_action in ("CALL", "PUT")
 
         top_scores_txt = "\n".join(
             f"• {item['pair']}: Score {item['score']} → {item['direction']}"
@@ -646,8 +768,17 @@ class ProMenuDesk:
         if not top or int(top.get("score", 0)) < threshold:
             return
 
+        if top.get("direction") not in ("CALL", "PUT"):
+            return
+
         ai_dec = analyze_top_setup(top, platform=f"{self.active_platform_key} ({self.timeframe})")
-        chosen_action = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else top.get("direction")
+        ai_dir = ai_dec.get("action") if ai_dec.get("action") in ("CALL", "PUT") else None
+        top_dir = top.get("direction")
+
+        # Require agreement if AI returns a direction; otherwise use verified CALL/PUT filter direction
+        if ai_dir and ai_dir != top_dir:
+            return
+        chosen_action = ai_dir or top_dir
         if chosen_action not in ("CALL", "PUT"):
             return
 
